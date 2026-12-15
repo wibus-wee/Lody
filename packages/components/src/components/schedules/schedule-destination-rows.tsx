@@ -14,6 +14,7 @@ const styles = stylex.create({
   reveal: { overflow: 'hidden' },
   ownChatButton: { maxWidth: 'calc(var(--spacing) * 56)' },
   chatPickerButton: { maxWidth: 'calc(var(--spacing) * 64)' },
+  chatPickerPopup: { width: 'var(--anchor-width)' },
   ownSessionActions: { display: 'flex', alignItems: 'center', gap: 'calc(var(--spacing) * 1)' },
   mutedValue: { fontSize: '0.9em', color: 'hsl(var(--muted-foreground) / 1)' },
   sessionName: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
@@ -228,6 +229,7 @@ export function ScheduleDestinationRows({
 function SessionPicker({
   sessions,
   value,
+  label,
   onChange,
   disabled,
 }: {
@@ -238,7 +240,12 @@ function SessionPicker({
   disabled?: boolean;
 }) {
   const { t } = useTranslation();
-  const picked = sessions.find((session) => session.id === value) ?? null;
+  // An archived chat is not in the pickable `sessions` list, but a schedule
+  // may still point at it. Keep its title on the trigger from `pickedSession`
+  // instead of falling back to the placeholder.
+  const picked =
+    sessions.find((session) => session.id === value) ??
+    (value && label ? { id: value, title: label } : null);
   // Picking one chat from a list you can filter as you type is the Combobox.
   return (
     <Combobox.Root
@@ -258,6 +265,8 @@ function SessionPicker({
         {...stylex.props(styles.chatPickerButton)}
       />
       <Combobox.Content
+        align="end"
+        className={stylex.props(styles.chatPickerPopup).className}
         search={
           <Combobox.Search
             aria-label={t('schedules.destination.searchChats', 'Search chats')}

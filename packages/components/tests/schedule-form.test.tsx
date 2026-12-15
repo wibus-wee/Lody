@@ -923,3 +923,63 @@ describe('Schedule MCP composer menu', () => {
     expect(synced?.footerHint).toBe(en['schedules.mcp.removedHint']);
   });
 });
+
+describe('Schedule destination chat picker', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  beforeAll(async () => {
+    if (!i18next.isInitialized)
+      await i18next.use(initReactI18next).init({
+        lng: 'en',
+        resources: { en: { translation: en } },
+        interpolation: { escapeValue: false },
+      });
+  });
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('keeps the title of an archived picked chat on the trigger', async () => {
+    const { ScheduleDestinationRows } =
+      await import('../src/components/schedules/schedule-destination-rows');
+    await act(async () =>
+      root.render(
+        <ScheduleDestinationRows
+          value={{ kind: 'existing_session', sessionId: 'archived-chat' }}
+          onChange={() => {}}
+          sessions={[{ id: 'active-chat', title: 'Active chat', detail: 'Code reviewer · Studio' }]}
+          pickedSession={{ id: 'archived-chat', title: 'Old archived chat' }}
+        />
+      )
+    );
+    const trigger = container.querySelector<HTMLButtonElement>(
+      `button[aria-label="${en['schedules.destination.chooseChat']}"]`
+    )!;
+    expect(trigger.textContent).toContain('Old archived chat');
+    expect(trigger.textContent).not.toContain(en['schedules.destination.chooseChat']);
+  });
+
+  it('shows the placeholder when no chat is picked', async () => {
+    const { ScheduleDestinationRows } =
+      await import('../src/components/schedules/schedule-destination-rows');
+    await act(async () =>
+      root.render(
+        <ScheduleDestinationRows
+          value={{ kind: 'existing_session', sessionId: '' }}
+          onChange={() => {}}
+          sessions={[]}
+        />
+      )
+    );
+    const trigger = container.querySelector<HTMLButtonElement>(
+      `button[aria-label="${en['schedules.destination.chooseChat']}"]`
+    )!;
+    expect(trigger.textContent).toContain(en['schedules.destination.chooseChat']);
+  });
+});

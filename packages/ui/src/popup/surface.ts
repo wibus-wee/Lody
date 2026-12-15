@@ -161,14 +161,24 @@ export const surface = stylex.create({
     scrollPaddingBlock: popup.scrollArrowHeight,
     outlineStyle: 'none',
   },
-  /** A row: a 28px control that happens to live in a list. */
+  /**
+   * A row: a 28px control that happens to live in a list.
+   *
+   * The row never shrinks: a list is a scrolling flex column, and without
+   * `flexShrink: 0` its rows compress toward the explicit `minHeight` when the
+   * list overflows, so a multi-line row's content spills out of its own box
+   * and overlaps its neighbours. The block padding keeps a multi-line row's
+   * content off the pill's edge; a single-line row still lands on the 28px
+   * control rung because its 18px line plus two 4px paddings is 26px.
+   */
   item: {
     boxSizing: 'border-box',
     display: 'flex',
     alignItems: 'center',
     gap: popup.itemGap,
     minHeight: popup.itemHeight,
-    paddingBlock: 0,
+    flexShrink: 0,
+    paddingBlock: popup.inset,
     paddingInline: popup.itemPaddingX,
     borderRadius: popup.itemRadius,
     cornerShape: corner.shape,
@@ -424,9 +434,8 @@ export type PopupSide = 'top' | 'bottom' | 'left' | 'right' | 'inline-start' | '
  *
  * StyleX cannot express `[data-starting-style]`, so both ends of the transition
  * are read off Base UI's transition status in JS and the hidden one is a class
- * of its own. A list only ever opens below its trigger, so `popupHidden` alone
- * covers it; a menu flips to stay on screen and a submenu opens beside its row,
- * so the direction is chosen from the side rather than assumed.
+ * of its own. A popup flips to stay on screen and a submenu opens beside its
+ * row, so the direction is chosen from the side rather than assumed.
  */
 export function hiddenSurfaceForSide(side: PopupSide | 'none' | undefined) {
   if (side === 'top') return surface.popupHiddenAbove;
