@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Fast repair on orb wake. Must finish in seconds and never install
+# dependencies; heavy work belongs in .agents/setup.
+set -euo pipefail
+
+# corepack is absent from the orb's Node 26 install. If a previous setup run
+# enabled it, keep its shims wired into PATH; if pnpm is still resolvable,
+# there is nothing to repair.
+if ! command -v pnpm >/dev/null 2>&1; then
+  corepack enable 2>/dev/null || true
+fi
+
+# A snapshot restore can land with an out-of-date lockfile result; this only
+# checks, it does not install.
+command -v pnpm >/dev/null 2>&1 || exit 0
+[ -d node_modules ] || exit 0
+pnpm install --frozen-lockfile --prefer-offline --ignore-scripts >/dev/null 2>&1 || true

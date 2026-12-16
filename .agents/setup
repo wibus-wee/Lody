@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Orb setup for Lody. Idempotent and non-interactive: a stale project snapshot
+# restores node_modules and the pnpm store, so this mostly re-verifies the
+# lockfile instead of downloading again.
+set -euo pipefail
+
+step() { printf '\n==> %s\n' "$*"; }
+
+# --- System packages ---------------------------------------------------------
+# The orb base image already ships git, python3, make and g++ (needed by the
+# native dependencies pnpm builds, e.g. better-sqlite3). Only install what is
+# missing, and only refresh the apt index when something is actually missing.
+missing_pkgs=()
+for pkg in python3 make g++; do
+  if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
+    missing_pkgs+=("$pkg")
+  fi
+done
+if ((${#missing_pkgs[@]} > 0)); then
+  step "Installing system packages: ${missing_pkgs[*]}"
+  apt-get update
+  apt-get install -y --no-install-recommends "${missing_pkgs[@]}"
+else
+  step "System packages already present (python3, make, g++)"
+fi
+
+# --- Toolchain ---------------------------------------------------------------
+# The orb base image provides Node.js 26 and pnpm 10.20.0, matching the repo's
+# engines range (>=22.23.4 <23 || >=24.22.1 <25 || >=26.12.1 <27) and the
+# packageManager pin (pnpm@10.20.0). Verify instead of reinstalling; a fresh
+# orb still gets the pinned pnpm through corepack as a fallback.
+node scripts/check-node-runtime.mjs
+
+step "Verifying pnpm (packageManager pin: pnpm@10.20.0)"
+pnpm_version="$(pnpm --version)"
+if [[ "$pnpm_version" != "10.20.0" ]]; then
+  command -v corepack >/dev/null || {
+    echo "error: pnpm $pnpm_version is installed but the repo pins 10.20.0 and corepack is unavailable" >&2
+    exit 1
+  }
+  corepack enable
+  corepack prepare pnpm@10.20.0 --activate
+fi
+corepack_enable_download_prompt=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 pnpm --version >/dev/null
+
+# --- Dependencies ------------------------------------------------------------
+# LODY_SKIP_ELECTRON_POSTINSTALL=1 mirrors CI's static-checks install: the
+# desktop app's Electron binary download is not needed to build, test, or run
+# the CLI/components in an orb, and it is the largest single download.
+# --prefer-offline lets a snapshot-restored store satisfy the install with no
+# network traffic beyond anything the lockfile changed.
+step "Installing dependencies (pnpm install --frozen-lockfile)"
+LODY_SKIP_ELECTRON_POSTINSTALL=1 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+  pnpm install --frozen-lockfile --prefer-offline
+
+step "Setup complete"
+printf 'node %s · pnpm %s\n' "$(node --version)" "$(pnpm --version)"
