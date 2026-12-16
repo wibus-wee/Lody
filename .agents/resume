@@ -10,8 +10,6 @@ if ! command -v pnpm >/dev/null 2>&1; then
   corepack enable 2>/dev/null || true
 fi
 
-# A snapshot restore can land with an out-of-date lockfile result; this only
-# checks, it does not install.
-command -v pnpm >/dev/null 2>&1 || exit 0
-[ -d node_modules ] || exit 0
-pnpm install --frozen-lockfile --prefer-offline --ignore-scripts >/dev/null 2>&1 || true
+# Nothing else to repair on wake: dependencies come from the project
+# snapshot, and reinstalling after a stale restore is setup's job, not
+# resume's (resume has a 10-second budget).
