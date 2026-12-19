@@ -1057,3 +1057,401 @@ fn project_skills_ignore_gitignore_while_preserving_git_symlink_and_file_browse_
             .any(|p| p == ".agents/skills/installed/SKILL.md")
     );
 }
+
+#[test]
+fn sqlite_turn_diff_store_get_latest_texts_batches_across_chunk_boundaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("batch-heads.sqlite3");
+    let store = SqliteTurnDiffStore::open(TurnDiffStoreConfig::new(&db_path)).unwrap();
+
+    assert!(
+        store
+            .get_latest_texts::<&str>("s_1", &[], None)
+            .unwrap()
+            .is_empty()
+    );
+
+    let proof = store.allocate_head_proof().unwrap();
+    // Seed 520 tracked paths (exceeding the 500-path SQLite chunk size), including a deleted head.
+    let mut events = Vec::with_capacity(520);
+    for i in 0..519 {
+        events.push(TurnDiffEventInput {
+            path: format!("src/file_{i:04}.txt"),
+            old_text: None,
+            new_text: Some(format!("content-{i}\n")),
+            new_is_current: true,
+            head_proof: Some(proof),
+            additions: 1,
+            deletions: 0,
+        });
+    }
+    events.push(TurnDiffEventInput {
+        path: "src/deleted.txt".to_string(),
+        old_text: Some("gone\n".to_string()),
+        new_text: None,
+        new_is_current: true,
+        head_proof: Some(proof),
+        additions: 0,
+        deletions: 1,
+    });
+    store
+        .record_turn("s_1", "t_1", Some("0001:t_1"), 1_000, 1_000, &events)
+        .unwrap();
+
+    let mut query_paths: Vec<String> = (0..519).map(|i| format!("src/file_{i:04}.txt")).collect();
+    query_paths.push("src/deleted.txt".to_string());
+    query_paths.push("src/untracked.txt".to_string());
+    // Include a duplicate to verify deduplication.
+    query_paths.push("src/file_0000.txt".to_string());
+
+    let batch = store.get_latest_texts("s_1", &query_paths, None).unwrap();
+    assert_eq!(batch.len(), 521);
+    assert_eq!(
+        batch.get("src/file_0000.txt"),
+        Some(&TrackedLatestText::Tracked {
+            text: Some("content-0\n".to_string())
+        })
+    );
+    assert_eq!(
+        batch.get("src/file_0518.txt"),
+        Some(&TrackedLatestText::Tracked {
+            text: Some("content-518\n".to_string())
+        })
+    );
+    assert_eq!(
+        batch.get("src/deleted.txt"),
+        Some(&TrackedLatestText::Tracked { text: None })
+    );
+    assert_eq!(
+        batch.get("src/untracked.txt"),
+        Some(&TrackedLatestText::Untracked)
+    );
+
+    // Enforce max_raw_bytes identically to get_latest_text.
+    let limited = store
+        .get_latest_texts("s_1", &["src/file_0000.txt", "src/deleted.txt"], Some(4))
+        .unwrap();
+    assert_eq!(
+        limited.get("src/file_0000.txt"),
+        Some(&TrackedLatestText::TooLarge {
+            raw_bytes: "content-0\n".len()
+        })
+    );
+    assert_eq!(
+        limited.get("src/deleted.txt"),
+        Some(&TrackedLatestText::Tracked { text: None })
+    );
+}
+
+#[test]
+fn capture_turn_snapshot_handles_mixed_changes_special_paths_symlinks_binary_and_scopes() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("mixed-repo");
+    init_git_repo(&repo);
+
+    let special_rel = "dir with spaces/quote's \"file\" 日本語.txt";
+    fs::create_dir_all(repo.join("dir with spaces")).unwrap();
+    fs::write(repo.join("modified.txt"), "old-1\nold-2\n").unwrap();
+    fs::write(repo.join("deleted.txt"), "remove-me\nline-2\n").unwrap();
+    fs::write(repo.join("dup_a.txt"), "shared-blob-body\n").unwrap();
+    fs::write(repo.join("dup_b.txt"), "shared-blob-body\n").unwrap();
+    fs::write(repo.join("empty_base.txt"), "").unwrap();
+    fs::write(repo.join(special_rel), "before-special\n").unwrap();
+    fs::write(repo.join("binary.bin"), [0_u8, 1, 2, 255, 0, 42]).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("modified.txt", repo.join("link_active.txt")).unwrap();
+        std::os::unix::fs::symlink("modified.txt", repo.join("link_deleted.txt")).unwrap();
+    }
+
+    run_git(&repo, &["add", "-A"]);
+    run_git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@lody.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-m",
+            "seed base files",
+        ],
+    );
+
+    // Create a feature branch with one committed change to test WorktreeBranch scope as well.
+    run_git(&repo, &["checkout", "-b", "feat/mixed"]);
+    fs::write(repo.join("branch_committed.txt"), "on-branch\n").unwrap();
+    run_git(&repo, &["add", "branch_committed.txt"]);
+    run_git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@lody.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-m",
+            "commit on feature branch",
+        ],
+    );
+
+    // Apply working-tree mutations: modify, delete, add, duplicate-OID edit, empty->text, special path, binary, symlinks.
+    fs::write(repo.join("modified.txt"), "old-1\nnew-2\nnew-3\n").unwrap();
+    fs::remove_file(repo.join("deleted.txt")).unwrap();
+    fs::write(repo.join("added.txt"), "brand-new\n").unwrap();
+    fs::write(repo.join("dup_a.txt"), "dup-a-changed\n").unwrap();
+    fs::write(repo.join("dup_b.txt"), "dup-b-changed\n").unwrap();
+    fs::write(repo.join("empty_base.txt"), "filled\n").unwrap();
+    fs::write(repo.join(special_rel), "after-special\nsecond-line\n").unwrap();
+    fs::write(repo.join("binary.bin"), [0_u8, 9, 8, 7, 0]).unwrap();
+    fs::write(repo.join("new_binary.bin"), [0_u8, 10, 20, 30]).unwrap();
+    #[cfg(unix)]
+    {
+        fs::remove_file(repo.join("link_deleted.txt")).unwrap();
+        std::os::unix::fs::symlink("added.txt", repo.join("link_added.txt")).unwrap();
+    }
+
+    let diff_store = LocalTurnDiffStore::new(temp.path().join("data"));
+    let ws = WorkspaceId("mixed-ws".to_string());
+
+    // 1. UncommittedOnly scope
+    let sid_uncommitted = SessionId("s_uncommitted".to_string());
+    let t1 = TurnId("t_1".to_string());
+    let summary = diff_store
+        .capture_turn_snapshot(
+            &ws,
+            &sid_uncommitted,
+            &t1,
+            &repo,
+            &DiffCaptureScope::UncommittedOnly,
+            30_000,
+        )
+        .unwrap();
+
+    let paths: Vec<&str> = summary
+        .files
+        .iter()
+        .map(|f| f.relative_path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "added.txt",
+            "deleted.txt",
+            special_rel,
+            "dup_a.txt",
+            "dup_b.txt",
+            "empty_base.txt",
+            "modified.txt",
+        ]
+    );
+    assert!(!paths.contains(&"binary.bin"));
+    assert!(!paths.contains(&"new_binary.bin"));
+    assert!(!paths.contains(&"link_active.txt"));
+    assert!(!paths.contains(&"link_deleted.txt"));
+    assert!(!paths.contains(&"link_added.txt"));
+    assert!(!paths.contains(&"branch_committed.txt"));
+
+    let by_path: std::collections::HashMap<&str, _> = summary
+        .files
+        .iter()
+        .map(|f| (f.relative_path.as_str(), f))
+        .collect();
+    assert_eq!(by_path["added.txt"].status, "added");
+    assert_eq!(by_path["added.txt"].additions, 1);
+    assert_eq!(by_path["added.txt"].deletions, 0);
+    assert_eq!(by_path["deleted.txt"].status, "deleted");
+    assert_eq!(by_path["deleted.txt"].additions, 0);
+    assert_eq!(by_path["deleted.txt"].deletions, 2);
+    assert_eq!(by_path["modified.txt"].status, "modified");
+    assert_eq!(by_path["modified.txt"].additions, 2);
+    assert_eq!(by_path["modified.txt"].deletions, 1);
+    assert_eq!(by_path["dup_a.txt"].status, "modified");
+    assert_eq!(by_path["dup_b.txt"].status, "modified");
+    assert_eq!(by_path["empty_base.txt"].status, "modified");
+    assert_eq!(by_path[special_rel].status, "modified");
+    assert_eq!(by_path[special_rel].additions, 2);
+    assert_eq!(by_path[special_rel].deletions, 1);
+
+    // Verify reconstructed old/new snapshots for special path and deduplicated blobs.
+    assert_eq!(
+        diff_store
+            .read_turn_file_texts(&ws, &sid_uncommitted, &t1, special_rel, 30_000, 1024 * 1024)
+            .unwrap(),
+        lody_ports::TurnFileTexts::Ready {
+            old_text: Some("before-special\n".to_string()),
+            new_text: Some("after-special\nsecond-line\n".to_string()),
+        }
+    );
+    assert_eq!(
+        diff_store
+            .read_turn_file_texts(&ws, &sid_uncommitted, &t1, "dup_b.txt", 30_000, 1024 * 1024)
+            .unwrap(),
+        lody_ports::TurnFileTexts::Ready {
+            old_text: Some("shared-blob-body\n".to_string()),
+            new_text: Some("dup-b-changed\n".to_string()),
+        }
+    );
+
+    // Turn 2 chaining: modified.txt uses SQLite tracked head; README.md uses git baseline.
+    fs::write(repo.join("modified.txt"), "old-1\nnew-2\nnew-3\nturn-2\n").unwrap();
+    fs::write(repo.join("README.md"), "init\nupdated-turn-2\n").unwrap();
+    let t2 = TurnId("t_2".to_string());
+    let summary_t2 = diff_store
+        .capture_turn_snapshot(
+            &ws,
+            &sid_uncommitted,
+            &t2,
+            &repo,
+            &DiffCaptureScope::UncommittedOnly,
+            31_000,
+        )
+        .unwrap();
+    let t2_paths: Vec<&str> = summary_t2
+        .files
+        .iter()
+        .map(|f| f.relative_path.as_str())
+        .collect();
+    assert_eq!(t2_paths, vec!["README.md", "modified.txt"]);
+    assert_eq!(
+        diff_store
+            .read_turn_file_texts(
+                &ws,
+                &sid_uncommitted,
+                &t2,
+                "modified.txt",
+                31_000,
+                1024 * 1024
+            )
+            .unwrap(),
+        lody_ports::TurnFileTexts::Ready {
+            old_text: Some("old-1\nnew-2\nnew-3\n".to_string()),
+            new_text: Some("old-1\nnew-2\nnew-3\nturn-2\n".to_string()),
+        }
+    );
+
+    // 2. WorktreeBranch scope against main includes branch_committed.txt as well.
+    let sid_branch = SessionId("s_branch".to_string());
+    let branch_summary = diff_store
+        .capture_turn_snapshot(
+            &ws,
+            &sid_branch,
+            &TurnId("t_b1".to_string()),
+            &repo,
+            &DiffCaptureScope::WorktreeBranch {
+                base_branch: Some("main".to_string()),
+            },
+            32_000,
+        )
+        .unwrap();
+    let branch_paths: Vec<&str> = branch_summary
+        .files
+        .iter()
+        .map(|f| f.relative_path.as_str())
+        .collect();
+    assert!(branch_paths.contains(&"branch_committed.txt"));
+    assert!(branch_paths.contains(&special_rel));
+    assert!(branch_paths.contains(&"deleted.txt"));
+    assert!(!branch_paths.contains(&"binary.bin"));
+}
+
+#[test]
+fn capture_turn_snapshot_handles_unborn_head_gracefully() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("unborn-repo");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "--initial-branch=main"]);
+    fs::write(repo.join("hello.txt"), "first line\nsecond line\n").unwrap();
+
+    let diff_store = LocalTurnDiffStore::new(temp.path().join("data"));
+    let summary = diff_store
+        .capture_turn_snapshot(
+            &WorkspaceId("unborn-ws".to_string()),
+            &SessionId("s_unborn".to_string()),
+            &TurnId("t_1".to_string()),
+            &repo,
+            &DiffCaptureScope::UncommittedOnly,
+            40_000,
+        )
+        .unwrap();
+    assert_eq!(summary.files.len(), 1);
+    assert_eq!(summary.files[0].relative_path, "hello.txt");
+    assert_eq!(summary.files[0].status, "added");
+    assert_eq!(summary.files[0].additions, 2);
+    assert_eq!(summary.files[0].deletions, 0);
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn capture_turn_snapshot_200_file_baseline_completes_well_below_settling_timeout() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("bench-200");
+    init_git_repo(&repo);
+
+    let file_count = 200usize;
+    let src_dir = repo.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    for i in 0..file_count {
+        let content = format!("// file {i}\nline-1\nline-2\nline-3\n");
+        fs::write(src_dir.join(format!("mod_{i:03}.rs")), content).unwrap();
+    }
+    run_git(&repo, &["add", "src"]);
+    run_git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@lody.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-m",
+            "seed 200 files",
+        ],
+    );
+
+    // Modify all 200 committed files so every path requires a git baseline read on turn 1.
+    for i in 0..file_count {
+        let updated = format!("// file {i}\nline-1\nline-2-modified\nline-3\nline-4-added\n");
+        fs::write(src_dir.join(format!("mod_{i:03}.rs")), updated).unwrap();
+    }
+
+    let diff_store = LocalTurnDiffStore::new(temp.path().join("data"));
+    let ws = WorkspaceId("bench-ws".to_string());
+    let sid = SessionId("s_bench_200".to_string());
+
+    let start = std::time::Instant::now();
+    let summary = diff_store
+        .capture_turn_snapshot(
+            &ws,
+            &sid,
+            &TurnId("t_1".to_string()),
+            &repo,
+            &DiffCaptureScope::UncommittedOnly,
+            20_000,
+        )
+        .unwrap();
+    let elapsed = start.elapsed();
+
+    eprintln!(
+        "200-file baseline capture_turn_snapshot elapsed: {:?}",
+        elapsed
+    );
+
+    assert_eq!(summary.files.len(), file_count);
+    for entry in &summary.files {
+        assert_eq!(entry.status, "modified");
+        assert_eq!(entry.additions, 3);
+        assert_eq!(entry.deletions, 2);
+    }
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "200-file baseline capture took {:?}, exceeding 5s settling timeout",
+        elapsed
+    );
+}

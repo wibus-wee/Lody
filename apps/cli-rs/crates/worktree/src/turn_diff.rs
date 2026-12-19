@@ -44,6 +44,10 @@ const DEFAULT_GC_TARGET_BYTES: u64 = 900 * 1024 * 1024;
 const GC_TURN_BATCH_SIZE: i64 = 128;
 const GC_VACUUM_PAGE_BATCH_SIZE: i64 = 1024;
 const MAX_TRACKED_CAPTURE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const GET_LATEST_TEXTS_SQLITE_CHUNK_SIZE: usize = 500;
+const MAX_LS_TREE_PATHS_PER_CHUNK: usize = 200;
+const MAX_LS_TREE_ARGV_BYTES_PER_CHUNK: usize = 16 * 1024;
+const MAX_BATCH_CAT_FILE_RAW_BYTES: u64 = 32 * 1024 * 1024;
 
 const CURRENT_SCHEMA_SQL: &str = "
   CREATE TABLE store_counters (
@@ -1059,6 +1063,79 @@ impl SqliteTurnDiffStore {
         Ok(TrackedLatestText::Tracked { text })
     }
 
+    /// Loads tracked head texts for many paths under a single SQLite mutex lock,
+    /// chunking `IN (...)` queries to stay safely below SQLite bind limits.
+    pub fn get_latest_texts<S: AsRef<str>>(
+        &self,
+        owner_id: &str,
+        paths: &[S],
+        max_raw_bytes: Option<usize>,
+    ) -> PortResult<HashMap<String, TrackedLatestText>> {
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut unique_paths: Vec<&str> = Vec::with_capacity(paths.len());
+        let mut out: HashMap<String, TrackedLatestText> = HashMap::with_capacity(paths.len());
+        for raw in paths {
+            let path = raw.as_ref();
+            if !out.contains_key(path) {
+                out.insert(path.to_string(), TrackedLatestText::Untracked);
+                unique_paths.push(path);
+            }
+        }
+
+        let conn = self.conn.lock();
+        for chunk in unique_paths.chunks(GET_LATEST_TEXTS_SQLITE_CHUNK_SIZE) {
+            let placeholders = (0..chunk.len())
+                .map(|idx| format!("?{}", idx + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT ph.path, ph.snapshot_id, COALESCE(s.raw_size, 0)
+                 FROM path_heads AS ph
+                 LEFT JOIN snapshots AS s ON s.id = ph.snapshot_id
+                 WHERE ph.owner_id = ?1 AND ph.path IN ({placeholders})"
+            );
+            let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            bound.push(owner_id.to_string().into());
+            for path in chunk {
+                bound.push((*path).to_string().into());
+            }
+
+            let mut stmt = conn.prepare(&sql).map_err(map_sql)?;
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(bound))
+                .map_err(map_sql)?;
+            let mut chunk_rows: Vec<(String, Option<i64>, i64)> = Vec::with_capacity(chunk.len());
+            while let Some(r) = rows.next().map_err(map_sql)? {
+                chunk_rows.push((
+                    r.get(0).map_err(map_sql)?,
+                    r.get(1).map_err(map_sql)?,
+                    r.get(2).map_err(map_sql)?,
+                ));
+            }
+            drop(rows);
+            drop(stmt);
+
+            for (path, sid, raw_sz) in chunk_rows {
+                let raw_bytes = usize::try_from(raw_sz).unwrap_or(usize::MAX);
+                if let Some(limit) = max_raw_bytes
+                    && raw_bytes > limit
+                {
+                    out.insert(path, TrackedLatestText::TooLarge { raw_bytes });
+                    continue;
+                }
+                let text = match sid {
+                    Some(id) => Some(read_snapshot_utf8(&conn, id)?),
+                    None => None,
+                };
+                out.insert(path, TrackedLatestText::Tracked { text });
+            }
+        }
+
+        Ok(out)
+    }
+
     pub fn gc(&self, now_ms: i64) -> PortResult<TurnDiffGcStats> {
         if self.cfg.read_only {
             return Err(PortError::new(
@@ -1997,19 +2074,248 @@ fn read_utf8_if_text(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn read_git_revision_file(workdir: &Path, rev: &str, rel_path: &str) -> Option<String> {
-    let spec = format!("{rev}:{rel_path}");
-    let out = Command::new("git")
-        .args(["show", &spec])
+fn is_valid_git_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn chunk_paths_for_ls_tree<'a>(paths: &[&'a str]) -> Vec<Vec<&'a str>> {
+    let mut chunks: Vec<Vec<&'a str>> = Vec::new();
+    let mut current: Vec<&'a str> = Vec::new();
+    let mut current_bytes = 0usize;
+    for &file_path in paths {
+        let path_bytes = file_path.len().saturating_add(1);
+        if !current.is_empty()
+            && (current.len() >= MAX_LS_TREE_PATHS_PER_CHUNK
+                || current_bytes.saturating_add(path_bytes) > MAX_LS_TREE_ARGV_BYTES_PER_CHUNK)
+        {
+            chunks.push(current);
+            current = Vec::new();
+            current_bytes = 0;
+        }
+        current.push(file_path);
+        current_bytes = current_bytes.saturating_add(path_bytes);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn run_git_cat_file_batch(workdir: &Path, input: &str) -> Option<Vec<u8>> {
+    let mut child = Command::new("git")
+        .args(["cat-file", "--batch"])
         .current_dir(workdir)
-        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !out.status.success() || out.stdout.contains(&0) {
+
+    let mut stdin = child.stdin.take()?;
+    let mut stdout = child.stdout.take()?;
+
+    // Feed stdin concurrently with draining stdout so large batches never deadlock on pipe buffers.
+    let (write_ok, read_res) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let ok = stdin.write_all(input.as_bytes()).is_ok();
+            drop(stdin);
+            ok
+        });
+        let mut buf = Vec::new();
+        let read_res = stdout.read_to_end(&mut buf).map(|_| buf);
+        let write_ok = writer.join().unwrap_or(false);
+        (write_ok, read_res)
+    });
+
+    let status = child.wait().ok()?;
+    if !write_ok || !status.success() {
         return None;
     }
-    String::from_utf8(out.stdout).ok()
+    read_res.ok()
+}
+
+fn parse_git_cat_file_batch_output(
+    stdout: &[u8],
+    expected_oids: &[String],
+) -> Option<HashMap<String, String>> {
+    let mut result = HashMap::with_capacity(expected_oids.len());
+    let mut offset = 0usize;
+    for expected_oid in expected_oids {
+        let rel_newline = stdout.get(offset..)?.iter().position(|&b| b == b'\n')?;
+        let newline = offset + rel_newline;
+        let header = std::str::from_utf8(&stdout[offset..newline]).ok()?.trim();
+        offset = newline + 1;
+        if header.ends_with(" missing") {
+            continue;
+        }
+        let mut parts = header.split(' ');
+        let oid = parts.next()?;
+        let obj_type = parts.next()?;
+        let size_str = parts.next()?;
+        if parts.next().is_some() || obj_type != "blob" {
+            return None;
+        }
+        let size: usize = size_str.parse().ok()?;
+        let end = offset.checked_add(size)?;
+        if end > stdout.len() {
+            return None;
+        }
+        let payload = &stdout[offset..end];
+        offset = end;
+        if stdout.get(offset) == Some(&b'\n') {
+            offset += 1;
+        }
+        if !payload.contains(&0)
+            && let Ok(text) = std::str::from_utf8(payload)
+        {
+            let key = if oid.is_empty() {
+                expected_oid.clone()
+            } else {
+                oid.to_string()
+            };
+            result.insert(key, text.to_string());
+        }
+    }
+    Some(result)
+}
+
+fn read_git_revision_files_batch(
+    workdir: &Path,
+    rev: &str,
+    rel_paths: &[&str],
+) -> HashMap<String, String> {
+    if rel_paths.is_empty() {
+        return HashMap::new();
+    }
+    let mut requested: HashSet<&str> = HashSet::with_capacity(rel_paths.len());
+    let mut unique_paths: Vec<&str> = Vec::with_capacity(rel_paths.len());
+    for &p in rel_paths {
+        if requested.insert(p) {
+            unique_paths.push(p);
+        }
+    }
+
+    let mut path_to_oid: HashMap<String, String> = HashMap::new();
+    let mut oids_to_fetch: Vec<(String, u64)> = Vec::new();
+    let mut seen_oids: HashSet<String> = HashSet::new();
+
+    for chunk in chunk_paths_for_ls_tree(&unique_paths) {
+        let mut cmd = Command::new("git");
+        cmd.args([
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "-l",
+            "-z",
+            rev,
+            "--",
+        ])
+        .args(&chunk)
+        .current_dir(workdir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+        let Ok(out) = cmd.output() else {
+            return HashMap::new();
+        };
+        if !out.status.success() {
+            return HashMap::new();
+        }
+
+        for record in out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            let Some(tab_idx) = record.iter().position(|&b| b == b'\t') else {
+                continue;
+            };
+            let Ok(header) = std::str::from_utf8(&record[..tab_idx]) else {
+                continue;
+            };
+            let Ok(file_path) = std::str::from_utf8(&record[tab_idx + 1..]) else {
+                continue;
+            };
+            if !requested.contains(file_path) {
+                continue;
+            }
+            let mut parts = header.split_ascii_whitespace();
+            let Some(mode) = parts.next() else {
+                continue;
+            };
+            let Some(entry_type) = parts.next() else {
+                continue;
+            };
+            let Some(oid) = parts.next() else {
+                continue;
+            };
+            let Some(size_raw) = parts.next() else {
+                continue;
+            };
+            if entry_type != "blob" || mode == "120000" {
+                continue;
+            }
+            if !is_valid_git_oid(oid) {
+                continue;
+            }
+            let Ok(size) = size_raw.parse::<u64>() else {
+                continue;
+            };
+            if size > MAX_TRACKED_CAPTURE_FILE_BYTES {
+                continue;
+            }
+            let oid_owned = oid.to_string();
+            path_to_oid.insert(file_path.to_string(), oid_owned.clone());
+            if seen_oids.insert(oid_owned.clone()) {
+                oids_to_fetch.push((oid_owned, size));
+            }
+        }
+    }
+
+    if oids_to_fetch.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut batches: Vec<Vec<String>> = Vec::new();
+    let mut current_batch: Vec<String> = Vec::new();
+    let mut current_bytes = 0u64;
+    for (oid, size) in oids_to_fetch {
+        if !current_batch.is_empty()
+            && current_bytes.saturating_add(size) > MAX_BATCH_CAT_FILE_RAW_BYTES
+        {
+            batches.push(current_batch);
+            current_batch = Vec::new();
+            current_bytes = 0;
+        }
+        current_batch.push(oid);
+        current_bytes = current_bytes.saturating_add(size);
+    }
+    if !current_batch.is_empty() {
+        batches.push(current_batch);
+    }
+
+    let mut fetched_by_oid: HashMap<String, String> = HashMap::new();
+    for batch in batches {
+        let mut input = String::with_capacity(batch.len() * 41);
+        for oid in &batch {
+            input.push_str(oid);
+            input.push('\n');
+        }
+        let Some(stdout) = run_git_cat_file_batch(workdir, &input) else {
+            continue;
+        };
+        let Some(parsed) = parse_git_cat_file_batch_output(&stdout, &batch) else {
+            continue;
+        };
+        fetched_by_oid.extend(parsed);
+    }
+
+    let mut by_path = HashMap::with_capacity(path_to_oid.len());
+    for (file_path, oid) in path_to_oid {
+        if let Some(text) = fetched_by_oid.get(&oid) {
+            by_path.insert(file_path, text.clone());
+        }
+    }
+    by_path
 }
 
 pub fn git_diff_base_ref_candidates(preferred_base_branch: Option<&str>) -> Vec<String> {
@@ -2375,27 +2681,58 @@ impl DiffStorePort for LocalTurnDiffStore {
             });
         }
 
-        let store = self.get_or_open_workspace_store(&workspace_id.0)?;
-        let head_proof = store.allocate_head_proof()?;
-        let mut events = Vec::new();
-
+        let mut surviving: Vec<(String, Option<String>)> = Vec::with_capacity(candidates.len());
         for rel_path in candidates {
             let disk_path = workdir.join(&rel_path);
-            let new_text = if disk_path.exists() {
-                let Some(txt) = read_utf8_if_text(&disk_path) else {
-                    continue;
-                };
-                Some(txt)
-            } else {
-                None
-            };
-
-            let old_text = match store.get_latest_text(&session_id.0, &rel_path, None)? {
-                TrackedLatestText::Tracked { text } => text,
-                TrackedLatestText::TooLarge { .. } => continue,
-                TrackedLatestText::Untracked => {
-                    read_git_revision_file(workdir, &baseline_rev, &rel_path)
+            let new_text = match fs::symlink_metadata(&disk_path) {
+                Ok(meta) if meta.file_type().is_symlink() => continue,
+                Ok(_) => {
+                    let Some(txt) = read_utf8_if_text(&disk_path) else {
+                        continue;
+                    };
+                    Some(txt)
                 }
+                Err(_) => None,
+            };
+            surviving.push((rel_path, new_text));
+        }
+
+        if surviving.is_empty() {
+            return Ok(TurnDiffSummary {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                files: Vec::new(),
+            });
+        }
+
+        let store = self.get_or_open_workspace_store(&workspace_id.0)?;
+        let head_proof = store.allocate_head_proof()?;
+
+        let surviving_paths: Vec<&str> = surviving.iter().map(|(p, _)| p.as_str()).collect();
+        let mut latest_by_path = store.get_latest_texts(&session_id.0, &surviving_paths, None)?;
+
+        let untracked_paths: Vec<&str> = surviving
+            .iter()
+            .filter_map(|(rel_path, _)| match latest_by_path.get(rel_path) {
+                None | Some(TrackedLatestText::Untracked) => Some(rel_path.as_str()),
+                Some(TrackedLatestText::Tracked { .. } | TrackedLatestText::TooLarge { .. }) => {
+                    None
+                }
+            })
+            .collect();
+
+        let mut git_baselines = if untracked_paths.is_empty() {
+            HashMap::new()
+        } else {
+            read_git_revision_files_batch(workdir, &baseline_rev, &untracked_paths)
+        };
+
+        let mut events = Vec::new();
+        for (rel_path, new_text) in surviving {
+            let old_text = match latest_by_path.remove(&rel_path) {
+                Some(TrackedLatestText::Tracked { text }) => text,
+                Some(TrackedLatestText::TooLarge { .. }) => continue,
+                None | Some(TrackedLatestText::Untracked) => git_baselines.remove(&rel_path),
             };
 
             if old_text == new_text {
