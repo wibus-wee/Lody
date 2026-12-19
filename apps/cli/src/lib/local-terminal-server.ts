@@ -1,5 +1,9 @@
 import fs from 'node:fs';
 import net from 'node:net';
+import {
+  getLocalIpcServerCredentials,
+  matchesLocalIpcToken,
+} from '@lody/shared/node/local-ipc-auth';
 import { getLocalTerminalSocketPath } from '@lody/shared/node/local-terminal';
 import { ensureLocalDaemonRunDir } from '@lody/shared/node/local-ipc';
 import {
@@ -14,6 +18,8 @@ import type { TerminalPtyServiceApi } from '@/lib/terminal-pty-service';
 import { removeStaleUnixSocket } from '@/lib/stale-unix-socket';
 
 const MAX_BUFFER_BYTES = 1024 * 1024;
+const HANDSHAKE_TIMEOUT_MS = 5_000;
+const HANDSHAKE_MAX_BYTES = 1024;
 
 export interface LocalTerminalServerConfig {
   logger: Logger;
@@ -253,10 +259,15 @@ async function startLocalTerminalServerInner(config: LocalTerminalServerConfig):
   // The terminal socket lives in the 0700 daemon run dir (S1); make sure the
   // dir exists even when this server starts before the IPC socket servers.
   ensureLocalDaemonRunDir();
-  const socketPath = getLocalTerminalSocketPath();
+  const { token, pipeSuffix } = getLocalIpcServerCredentials();
+  const socketPath = getLocalTerminalSocketPath(undefined, pipeSuffix);
   await removeStaleUnixSocket(socketPath, 'local_terminal_socket_in_use');
 
   const server = net.createServer((socket) => {
+    let authenticated = false;
+    let handshakeBytes = 0;
+    const authenticationDeadline = setTimeout(() => socket.destroy(), HANDSHAKE_TIMEOUT_MS);
+    authenticationDeadline.unref();
     let buffer = '';
     // One decoder per connection: a pasted multi-byte character can land on a
     // socket chunk boundary, and per-chunk `toString('utf8')` would turn it into
@@ -264,16 +275,27 @@ async function startLocalTerminalServerInner(config: LocalTerminalServerConfig):
     const decodeChunk = createUtf8StreamDecoder();
     const state = createTerminalSocketState();
     activeClientSockets.add(socket);
-    const unsubscribe = config.terminalPtyService.onEvent((event) => {
-      publishTerminalEvent(socket, state, event);
-    });
+    let unsubscribe: (() => void) | null = null;
 
-    socket.on('data', (chunk) => {
+    socket.on('data', (chunk: Buffer) => {
+      if (!authenticated) {
+        const newline = chunk.indexOf(0x0a);
+        handshakeBytes += newline < 0 ? chunk.length : newline;
+        if (handshakeBytes > HANDSHAKE_MAX_BYTES) {
+          socket.destroy();
+          return;
+        }
+      }
+
       buffer += decodeChunk(chunk);
       // Compare char length (O(1)) rather than re-scanning the whole buffer with
       // Buffer.byteLength on every chunk (O(n²) across a large multi-chunk paste).
       // This is a safety cap against an unbounded line, so an approximate bound is fine.
       if (buffer.length > MAX_BUFFER_BYTES) {
+        if (!authenticated) {
+          socket.destroy();
+          return;
+        }
         send(socket, {
           type: 'error',
           code: 'payload_too_large',
@@ -285,8 +307,37 @@ async function startLocalTerminalServerInner(config: LocalTerminalServerConfig):
 
       let newlineIndex = buffer.indexOf('\n');
       while (newlineIndex >= 0) {
+        if (socket.destroyed) return;
         const line = buffer.slice(0, newlineIndex).trim();
         buffer = buffer.slice(newlineIndex + 1);
+        if (!authenticated) {
+          let hello: unknown;
+          try {
+            hello = JSON.parse(line);
+          } catch {
+            socket.destroy();
+            return;
+          }
+          if (
+            !hello ||
+            typeof hello !== 'object' ||
+            !('type' in hello) ||
+            hello.type !== 'authenticate' ||
+            !('token' in hello) ||
+            !matchesLocalIpcToken(token, hello.token)
+          ) {
+            socket.destroy();
+            return;
+          }
+          authenticated = true;
+          clearTimeout(authenticationDeadline);
+          unsubscribe = config.terminalPtyService.onEvent((event) => {
+            publishTerminalEvent(socket, state, event);
+          });
+          socket.write(`${JSON.stringify({ type: 'authenticated' })}\n`);
+          newlineIndex = buffer.indexOf('\n');
+          continue;
+        }
         if (line) {
           let raw: unknown;
           try {
@@ -319,8 +370,9 @@ async function startLocalTerminalServerInner(config: LocalTerminalServerConfig):
     });
 
     socket.on('close', () => {
+      clearTimeout(authenticationDeadline);
       activeClientSockets.delete(socket);
-      unsubscribe();
+      unsubscribe?.();
     });
     socket.on('error', (error) => {
       config.logger.debug(`[terminal] socket error: ${error.message}`);

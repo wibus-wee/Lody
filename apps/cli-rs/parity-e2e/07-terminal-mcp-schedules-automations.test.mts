@@ -21,17 +21,25 @@ class TerminalSocketClient {
   private buf = '';
   readonly events: any[] = [];
   private readonly socketPath: string;
+  private readonly token: string;
 
-  constructor(socketPath: string) {
+  constructor(socketPath: string, token: string) {
     this.socketPath = socketPath;
+    this.token = token;
   }
 
   async connect(): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       const sock = net.createConnection(this.socketPath);
       this.socket = sock;
-      sock.once('connect', () => resolve());
+      let authenticated = false;
+      sock.once('connect', () => {
+        sock.write(`${JSON.stringify({ type: 'authenticate', token: this.token })}\n`);
+      });
       sock.once('error', reject);
+      sock.once('close', () => {
+        if (!authenticated) reject(new Error('terminal socket closed before authentication'));
+      });
       sock.on('data', (chunk) => {
         this.buf += chunk.toString('utf8');
         let idx: number;
@@ -40,7 +48,18 @@ class TerminalSocketClient {
           this.buf = this.buf.slice(idx + 1);
           if (!line) continue;
           try {
-            this.events.push(JSON.parse(line));
+            const parsed = JSON.parse(line);
+            if (!authenticated) {
+              if (parsed?.type === 'authenticated') {
+                authenticated = true;
+                resolve();
+              } else {
+                sock.destroy();
+                reject(new Error(`unexpected terminal auth reply: ${line}`));
+              }
+              continue;
+            }
+            this.events.push(parsed);
           } catch {}
         }
       });
@@ -60,7 +79,7 @@ class TerminalSocketClient {
 test('07.1 Local Terminal PTY server supports list, open, attach, input/output, resize, and close', async () => {
   const daemon = await startDaemon();
   const dp = await daemon.connectDataPlane();
-  const term = new TerminalSocketClient(daemon.terminalSocketPath);
+  const term = new TerminalSocketClient(daemon.terminalSocketPath, daemon.runInfo.token);
   try {
     const mid = daemon.machineId;
     const wsId = daemon.workspaceId;
@@ -93,7 +112,12 @@ test('07.1 Local Terminal PTY server supports list, open, attach, input/output, 
       name: 'parity-term-repo',
       path: repoDir,
     });
-    dp.sendUpdate(wsId, 'peer-term', { scope: 'meta' }, { kind: 'flock-json', bundle: meta.exportJson() });
+    dp.sendUpdate(
+      wsId,
+      'peer-term',
+      { scope: 'meta' },
+      { kind: 'flock-json', bundle: meta.exportJson() }
+    );
 
     await waitUntil(() => fs.existsSync(daemon.terminalSocketPath), 'terminal unix socket exists');
     await term.connect();
@@ -112,7 +136,10 @@ test('07.1 Local Terminal PTY server supports list, open, attach, input/output, 
     const openReqId = `open-${crypto.randomUUID().slice(0, 8)}`;
     term.send({ type: 'open', requestId: openReqId, sessionId: sid, cols: 80, rows: 24 });
     const opened = await waitUntil(
-      () => term.events.find((e) => e.requestId === openReqId && (e.type === 'opened' || e.type === 'error')),
+      () =>
+        term.events.find(
+          (e) => e.requestId === openReqId && (e.type === 'opened' || e.type === 'error')
+        ),
       'terminal opened event'
     );
     assert.equal(opened.type, 'opened', JSON.stringify(opened));
@@ -120,7 +147,10 @@ test('07.1 Local Terminal PTY server supports list, open, attach, input/output, 
 
     term.send({ type: 'attach', requestId: 'attach-1', terminalId, cols: 80, rows: 24 });
     await waitUntil(
-      () => term.events.some((e) => e.terminalId === terminalId && (e.type === 'title' || e.type === 'data')),
+      () =>
+        term.events.some(
+          (e) => e.terminalId === terminalId && (e.type === 'title' || e.type === 'data')
+        ),
       'terminal attach acknowledged'
     );
 
@@ -205,14 +235,31 @@ test('07.2 Lody MCP HTTP server injected into ACP session/new exposes complete l
       name: 'parity-mcp-repo',
       path: repoDir,
     });
-    dp.sendUpdate(wsId, 'peer-mcp', { scope: 'meta' }, { kind: 'flock-json', bundle: meta.exportJson() });
+    dp.sendUpdate(
+      wsId,
+      'peer-mcp',
+      { scope: 'meta' },
+      { kind: 'flock-json', bundle: meta.exportJson() }
+    );
 
-    await waitUntil(() => fs.existsSync(mcpDumpPath), 'mock ACP received mcpServers in session/new', 20_000);
+    await waitUntil(
+      () => fs.existsSync(mcpDumpPath),
+      'mock ACP received mcpServers in session/new',
+      20_000
+    );
     const mcpServers = JSON.parse(fs.readFileSync(mcpDumpPath, 'utf8')) as any[];
-    assert.ok(Array.isArray(mcpServers) && mcpServers.length > 0, `expected injected mcpServers, got: ${JSON.stringify(mcpServers)}`);
+    assert.ok(
+      Array.isArray(mcpServers) && mcpServers.length > 0,
+      `expected injected mcpServers, got: ${JSON.stringify(mcpServers)}`
+    );
 
-    const lodyHttp = mcpServers.find((s) => s.name === 'lody' && s.type === 'http' && typeof s.url === 'string');
-    assert.ok(lodyHttp, `expected http lody MCP server in session/new, got: ${JSON.stringify(mcpServers)}`);
+    const lodyHttp = mcpServers.find(
+      (s) => s.name === 'lody' && s.type === 'http' && typeof s.url === 'string'
+    );
+    assert.ok(
+      lodyHttp,
+      `expected http lody MCP server in session/new, got: ${JSON.stringify(mcpServers)}`
+    );
 
     const mcpHeaders: Record<string, string> = {
       'content-type': 'application/json',
@@ -225,7 +272,10 @@ test('07.2 Lody MCP HTTP server injected into ACP session/new exposes complete l
     }
 
     const postMcp = async (body: Record<string, unknown>, sessionHeader?: string) => {
-      const headers = { ...mcpHeaders, ...(sessionHeader ? { 'mcp-session-id': sessionHeader } : {}) };
+      const headers = {
+        ...mcpHeaders,
+        ...(sessionHeader ? { 'mcp-session-id': sessionHeader } : {}),
+      };
       const res = await fetch(lodyHttp.url, {
         method: 'POST',
         headers,
@@ -243,7 +293,12 @@ test('07.2 Lody MCP HTTP server injected into ACP session/new exposes complete l
           }
         }
       }
-      return { status: res.status, sessionId: res.headers.get('mcp-session-id') ?? undefined, json: parsed, raw: text };
+      return {
+        status: res.status,
+        sessionId: res.headers.get('mcp-session-id') ?? undefined,
+        json: parsed,
+        raw: text,
+      };
     };
 
     const init = await postMcp({
@@ -276,7 +331,10 @@ test('07.2 Lody MCP HTTP server injected into ACP session/new exposes complete l
       'lody_automation',
       'lody_report_preview_candidate',
     ]) {
-      assert.ok(toolNames.includes(requiredTool), `missing MCP tool ${requiredTool}; got: ${toolNames.join(', ')}`);
+      assert.ok(
+        toolNames.includes(requiredTool),
+        `missing MCP tool ${requiredTool}; got: ${toolNames.join(', ')}`
+      );
     }
 
     const helpCall = await postMcp(
@@ -284,7 +342,9 @@ test('07.2 Lody MCP HTTP server injected into ACP session/new exposes complete l
       init.sessionId
     );
     assert.equal(helpCall.status, 200, helpCall.raw);
-    assert.ok(Array.isArray(helpCall.json?.result?.content) && helpCall.json.result.content.length > 0);
+    assert.ok(
+      Array.isArray(helpCall.json?.result?.content) && helpCall.json.result.content.length > 0
+    );
 
     let nextRpcId = 4;
     const callCatalog = async (args: Record<string, unknown>) => {
@@ -473,7 +533,12 @@ test('07.3 /schedule-control, /automation-control, /workspace-bundle & session/p
     meta.set(['m', roomId, 'isArchived'], false);
     meta.set(['m', roomId, 'createdAt'], new Date().toISOString());
     meta.set(['m', roomId, 'status'], { type: 'idle' });
-    dp.sendUpdate(wsId, 'peer-prev', { scope: 'meta' }, { kind: 'flock-json', bundle: meta.exportJson() });
+    dp.sendUpdate(
+      wsId,
+      'peer-prev',
+      { scope: 'meta' },
+      { kind: 'flock-json', bundle: meta.exportJson() }
+    );
     await dp.join(wsId, 'peer-prev', { scope: 'doc', docId: roomId });
 
     const schedList = await daemon.controlPost('/schedule-control', {
@@ -538,7 +603,11 @@ test('07.3 /schedule-control, /automation-control, /workspace-bundle & session/p
       source: { devServerType: 'vite' },
     });
     assert.equal(rep.status, 200, JSON.stringify(rep.final));
-    assert.equal(localSessionControl.isLocalSessionControlResponse(rep.final), true, JSON.stringify(rep.final));
+    assert.equal(
+      localSessionControl.isLocalSessionControlResponse(rep.final),
+      true,
+      JSON.stringify(rep.final)
+    );
     assert.equal(rep.final.type, 'session/preview-candidate-report_response');
     assert.equal(rep.final.success, true, JSON.stringify(rep.final));
 
@@ -550,7 +619,11 @@ test('07.3 /schedule-control, /automation-control, /workspace-bundle & session/p
       requestedByUserId: daemon.userId,
     });
     assert.equal(prevStatus.status, 200, JSON.stringify(prevStatus.final));
-    assert.equal(localSessionControl.isLocalSessionControlResponse(prevStatus.final), true, JSON.stringify(prevStatus.final));
+    assert.equal(
+      localSessionControl.isLocalSessionControlResponse(prevStatus.final),
+      true,
+      JSON.stringify(prevStatus.final)
+    );
     assert.equal(prevStatus.final.type, 'session/preview-status_response');
 
     const prevRevoke = await daemon.sessionControl({
@@ -562,7 +635,11 @@ test('07.3 /schedule-control, /automation-control, /workspace-bundle & session/p
       reason: 'parity-test',
     });
     assert.equal(prevRevoke.status, 200, JSON.stringify(prevRevoke.final));
-    assert.equal(localSessionControl.isLocalSessionControlResponse(prevRevoke.final), true, JSON.stringify(prevRevoke.final));
+    assert.equal(
+      localSessionControl.isLocalSessionControlResponse(prevRevoke.final),
+      true,
+      JSON.stringify(prevRevoke.final)
+    );
     assert.equal(prevRevoke.final.type, 'session/preview-revoke_response');
   } finally {
     previewServer.close();

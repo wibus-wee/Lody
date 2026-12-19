@@ -88,7 +88,6 @@ import { PublicBrowserService } from './services/public-browser-service'
 import { desktopInstallationProfile, isLocalPlatform } from './platform'
 import { mainPlatformKind } from './platform'
 import { getLocalDaemonRunFilePath, readLocalDaemonRunFile } from '@lody/shared/node/local-ipc'
-import { resolveLocalTerminalSocketPath } from '@lody/shared/node/local-terminal'
 import {
   getInitialDesktopPath,
   markOnboardingCompleted,
@@ -296,9 +295,11 @@ export function startApplication(
         await authService.login.complete(token)
       })
     }
-    terminalRelay = new TerminalRelay(() =>
-      resolveLocalTerminalSocketPath(mainPlatformKind, getLocalDaemonRunFilePath(mainPlatformKind))
-    )
+    terminalRelay = new TerminalRelay(() => {
+      const run = readLocalDaemonRunFile(getLocalDaemonRunFilePath(mainPlatformKind))
+      if (!run.token || !run.terminalSocketPath) throw new Error('local_ipc_credentials_missing')
+      return { socketPath: run.terminalSocketPath, token: run.token }
+    })
     loroDataPlaneRelay = new LoroDataPlaneRelay(() => {
       const run = readLocalDaemonRunFile(getLocalDaemonRunFilePath(mainPlatformKind))
       if (!run.token || !run.dataPlaneSocketPath) throw new Error('local_ipc_credentials_missing')
@@ -523,12 +524,12 @@ export function startApplication(
         applicationRuntime = createShellRuntime()
         bindUserShellEnvCacheLegacy(applicationRuntime)
         warmupUserShellEnvCacheLegacy()
-        terminalRelay = new TerminalRelay(() =>
-          resolveLocalTerminalSocketPath(
-            mainPlatformKind,
-            getLocalDaemonRunFilePath(mainPlatformKind)
-          )
-        )
+        terminalRelay = new TerminalRelay(() => {
+          const run = readLocalDaemonRunFile(getLocalDaemonRunFilePath(mainPlatformKind))
+          if (!run.token || !run.terminalSocketPath)
+            throw new Error('local_ipc_credentials_missing')
+          return { socketPath: run.terminalSocketPath, token: run.token }
+        })
         loroDataPlaneRelay = new LoroDataPlaneRelay(() => {
           const run = readLocalDaemonRunFile(getLocalDaemonRunFilePath(mainPlatformKind))
           if (!run.token || !run.dataPlaneSocketPath)

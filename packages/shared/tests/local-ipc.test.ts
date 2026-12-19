@@ -597,6 +597,88 @@ describe('local IPC socket client', () => {
     }
   );
 
+  it('requires a 64-hex random pipe suffix or daemon.json terminalSocketPath on win32', () => {
+    const tmpDir = makeTempDir('lody-win32-terminal-');
+    const previousDataDir = process.env.LODY_DATA_DIR;
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    process.env.LODY_DATA_DIR = tmpDir;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      const require = createRequire(import.meta.url);
+      const cjs = require('../src/node/local-terminal.cjs') as {
+        getLocalTerminalSocketPath: (platform?: string, pipeSuffix?: string) => string;
+        resolveLocalTerminalSocketPath: (platform?: string, runFilePath?: string) => string;
+      };
+      const suffix = 'a'.repeat(64);
+      const expectedPipe = `\\\\.\\pipe\\lody-oss-terminal-${suffix}`;
+
+      // Without daemon.json or pipeSuffix, neither TS nor CJS returns a deterministic pipe path.
+      expect(() => getLocalTerminalSocketPath('local')).toThrow();
+      expect(() => cjs.getLocalTerminalSocketPath('local')).toThrow();
+
+      // With a valid 64-hex pipeSuffix, both TS and CJS produce the randomized named pipe.
+      expect(getLocalTerminalSocketPath('local', suffix)).toBe(expectedPipe);
+      expect(cjs.getLocalTerminalSocketPath('local', suffix)).toBe(expectedPipe);
+
+      // Invalid pipeSuffix is rejected.
+      expect(() => getLocalTerminalSocketPath('local', 'short')).toThrow(
+        /invalid_local_pipe_suffix/
+      );
+      expect(() => cjs.getLocalTerminalSocketPath('local', 'short')).toThrow(
+        /invalid_local_pipe_suffix/
+      );
+
+      // daemon.json without terminalSocketPath fails closed on win32.
+      const runFilePath = path.join(tmpDir, 'run', 'daemon.json');
+      writeLocalDaemonRunFile(
+        {
+          pid: 123,
+          socketPath: `\\\\.\\pipe\\lody-oss-probe-${suffix}`,
+          controlSocketPath: `\\\\.\\pipe\\lody-oss-control-${suffix}`,
+          version: '0.0.0-test',
+          startedAt: '2026-06-29T00:00:00.000Z',
+        },
+        runFilePath
+      );
+      expect(() => getLocalTerminalSocketPath('local')).toThrow(/local_terminal_endpoint_missing/);
+      expect(() => cjs.getLocalTerminalSocketPath('local')).toThrow(
+        /local_terminal_endpoint_missing/
+      );
+      expect(() => resolveLocalTerminalSocketPath('local', runFilePath)).toThrow(
+        /local_terminal_endpoint_missing/
+      );
+      expect(() => cjs.resolveLocalTerminalSocketPath('local', runFilePath)).toThrow(
+        /local_terminal_endpoint_missing/
+      );
+
+      // daemon.json with terminalSocketPath resolves cleanly in both TS and CJS.
+      writeLocalDaemonRunFile(
+        {
+          pid: 123,
+          socketPath: `\\\\.\\pipe\\lody-oss-probe-${suffix}`,
+          controlSocketPath: `\\\\.\\pipe\\lody-oss-control-${suffix}`,
+          terminalSocketPath: expectedPipe,
+          version: '0.0.0-test',
+          startedAt: '2026-06-29T00:00:00.000Z',
+        },
+        runFilePath
+      );
+      expect(getLocalTerminalSocketPath('local')).toBe(expectedPipe);
+      expect(cjs.getLocalTerminalSocketPath('local')).toBe(expectedPipe);
+      expect(resolveLocalTerminalSocketPath('local', runFilePath)).toBe(expectedPipe);
+      expect(cjs.resolveLocalTerminalSocketPath('local', runFilePath)).toBe(expectedPipe);
+    } finally {
+      if (originalPlatform) {
+        Object.defineProperty(process, 'platform', originalPlatform);
+      }
+      if (previousDataDir === undefined) {
+        delete process.env.LODY_DATA_DIR;
+      } else {
+        process.env.LODY_DATA_DIR = previousDataDir;
+      }
+    }
+  });
+
   it('enforces the 262,144-byte serialized request and raw response limit on local v3 machine RPC', async () => {
     const socketPath = makeSocketPath('v3-limit');
     let serverRequests = 0;

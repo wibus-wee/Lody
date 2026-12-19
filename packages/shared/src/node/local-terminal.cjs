@@ -1,6 +1,4 @@
-const crypto = require('node:crypto');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { getInstallationProfile, getLodyDataDir } = require('./installation-profile.cjs');
 
@@ -12,23 +10,36 @@ const { getInstallationProfile, getLodyDataDir } = require('./installation-profi
 // sockaddr_un.sun_path is ~104 bytes on macOS and 108 on Linux, including the
 // trailing NUL; binding a longer path fails at the OS level.
 const MAX_UNIX_SOCKET_PATH_BYTES = 103;
+const PIPE_SUFFIX_RE = /^[a-f0-9]{64}$/;
 
-function getUserSocketSuffix() {
-  if (typeof process.getuid === 'function') {
-    return String(process.getuid());
+function readPublishedTerminalSocketPath(runFilePath) {
+  const raw = fs.readFileSync(runFilePath, 'utf8');
+  const parsed = JSON.parse(raw);
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    !Array.isArray(parsed) &&
+    typeof parsed.terminalSocketPath === 'string' &&
+    parsed.terminalSocketPath.trim().length > 0
+  ) {
+    return parsed.terminalSocketPath.trim();
   }
-  const userInfo = os.userInfo();
-  return crypto
-    .createHash('sha256')
-    .update(`${userInfo.uid}:${userInfo.username}:${os.homedir()}`)
-    .digest('hex')
-    .slice(0, 16);
+  return null;
 }
 
-function getLocalTerminalSocketPath(platform) {
+function getLocalTerminalSocketPath(platform, pipeSuffix) {
   const basename = `${getInstallationProfile(platform).namespace}-terminal`;
   if (process.platform === 'win32') {
-    return `\\\\.\\pipe\\${basename}-${getUserSocketSuffix()}`;
+    if (!pipeSuffix) {
+      const runFilePath = path.join(getLodyDataDir(platform), 'run', 'daemon.json');
+      const published = readPublishedTerminalSocketPath(runFilePath);
+      if (!published) throw new Error('local_terminal_endpoint_missing');
+      return published;
+    }
+    if (typeof pipeSuffix !== 'string' || !PIPE_SUFFIX_RE.test(pipeSuffix)) {
+      throw new Error('invalid_local_pipe_suffix');
+    }
+    return `\\\\.\\pipe\\${basename}-${pipeSuffix}`;
   }
 
   // Same 0700 run dir as the control/probe sockets — never a world-writable
@@ -45,17 +56,15 @@ function resolveLocalTerminalSocketPath(
   platform,
   runFilePath = path.join(getLodyDataDir(platform), 'run', 'daemon.json')
 ) {
+  if (process.platform === 'win32') {
+    const published = readPublishedTerminalSocketPath(runFilePath);
+    if (!published) throw new Error('local_terminal_endpoint_missing');
+    return published;
+  }
   try {
-    const raw = fs.readFileSync(runFilePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      !Array.isArray(parsed) &&
-      typeof parsed.terminalSocketPath === 'string' &&
-      parsed.terminalSocketPath.trim().length > 0
-    ) {
-      return parsed.terminalSocketPath.trim();
+    const published = readPublishedTerminalSocketPath(runFilePath);
+    if (published) {
+      return published;
     }
   } catch {
     // Missing/unreadable run file or older Node run file without terminalSocketPath.
