@@ -7,6 +7,7 @@ import {
   constants,
   lstatSync,
   mkdirSync,
+  readFileSync,
   realpathSync,
   statSync,
   unlinkSync,
@@ -28,8 +29,21 @@ const REAL_GH_PATH_PLACEHOLDER = '__LODY_REAL_GH_PATH__';
 const BROKER_STATE_PATH_PLACEHOLDER = '__LODY_BROKER_STATE_PATH__';
 const MANAGED_TOKEN_MARKER_ENV = LODY_MANAGED_GH_TOKEN_SHA256_ENV;
 
-const getWindowsExecutableCandidateNames = (name: string): string[] =>
-  ['.exe', '.cmd', '.bat', '.com'].map((ext) => `${name}${ext}`).concat(name);
+const getWindowsNativeExecutableCandidateNames = (name: string): string[] =>
+  ['.exe', '.com'].map((ext) => `${name}${ext}`);
+
+const getWindowsFallbackExecutableCandidateNames = (name: string): string[] =>
+  ['.cmd', '.bat'].map((ext) => `${name}${ext}`).concat(name);
+
+const isWindowsBatchFile = (filePath: string): boolean => {
+  const lower = filePath.toLowerCase();
+  return lower.endsWith('.cmd') || lower.endsWith('.bat');
+};
+
+const isWindowsNativeExecutable = (filePath: string): boolean => {
+  const lower = filePath.toLowerCase();
+  return lower.endsWith('.exe') || lower.endsWith('.com');
+};
 
 const normalizeComparablePath = (value: string): string => {
   const resolved = path.resolve(value);
@@ -59,6 +73,37 @@ const isExecutableFile = (filePath: string): boolean => {
   }
 };
 
+const resolveNativeWindowsShimTarget = (
+  filePath: string,
+  excludedComparablePath: string
+): string | null => {
+  if (process.platform !== 'win32' || !isWindowsBatchFile(filePath)) {
+    return null;
+  }
+  try {
+    const ext = path.extname(filePath);
+    const shimMetaPath = `${filePath.slice(0, filePath.length - ext.length)}.shim`;
+    const content = readFileSync(shimMetaPath, 'utf8');
+    const match = /^\s*path\s*=\s*"?([^"\r\n]+?)"?\s*$/im.exec(content);
+    if (!match?.[1]) {
+      return null;
+    }
+    const target = path.isAbsolute(match[1])
+      ? match[1]
+      : path.resolve(path.dirname(filePath), match[1]);
+    if (
+      isWindowsNativeExecutable(target) &&
+      isExecutableFile(target) &&
+      toComparablePath(target) !== excludedComparablePath
+    ) {
+      return target;
+    }
+  } catch {
+    // No sibling .shim metadata file or unreadable.
+  }
+  return null;
+};
+
 const resolveExecutableFromPath = (name: string, excludedPath: string): string | null => {
   const pathEnv = process.env.PATH;
   if (!pathEnv) {
@@ -68,8 +113,11 @@ const resolveExecutableFromPath = (name: string, excludedPath: string): string |
   const excludedComparablePath = toComparablePath(excludedPath);
   const excludedComparableDir = toComparablePath(path.dirname(excludedPath));
   const managedRoot = toComparablePath(path.join(getLodyDataDir(), 'gh-session-bin'));
-  const candidateNames =
-    process.platform === 'win32' ? getWindowsExecutableCandidateNames(name) : [name];
+  const legacyBinDir = toComparablePath(path.join(getLodyDataDir(), 'bin'));
+  const isWin = process.platform === 'win32';
+  const primaryNames = isWin ? getWindowsNativeExecutableCandidateNames(name) : [name];
+  const fallbackNames = isWin ? getWindowsFallbackExecutableCandidateNames(name) : [];
+  let fallbackCandidate: string | null = null;
 
   for (const dir of pathEnv.split(path.delimiter)) {
     if (!dir) {
@@ -80,12 +128,12 @@ const resolveExecutableFromPath = (name: string, excludedPath: string): string |
     if (
       comparableDir === excludedComparableDir ||
       path.dirname(comparableDir) === managedRoot ||
-      comparableDir === toComparablePath(path.join(getLodyDataDir(), 'bin'))
+      comparableDir === legacyBinDir
     ) {
       continue;
     }
 
-    for (const candidateName of candidateNames) {
+    for (const candidateName of primaryNames) {
       const candidatePath = path.join(dir, candidateName);
       if (!isExecutableFile(candidatePath)) {
         continue;
@@ -95,9 +143,24 @@ const resolveExecutableFromPath = (name: string, excludedPath: string): string |
       }
       return candidatePath;
     }
+
+    for (const candidateName of fallbackNames) {
+      const candidatePath = path.join(dir, candidateName);
+      if (!isExecutableFile(candidatePath)) {
+        continue;
+      }
+      if (toComparablePath(candidatePath) === excludedComparablePath) {
+        continue;
+      }
+      const nativeTarget = resolveNativeWindowsShimTarget(candidatePath, excludedComparablePath);
+      if (nativeTarget) {
+        return nativeTarget;
+      }
+      fallbackCandidate ??= candidatePath;
+    }
   }
 
-  return null;
+  return fallbackCandidate;
 };
 
 const wrapperSourceTemplate = `const { spawn } = require('child_process');
@@ -112,7 +175,18 @@ const MANAGED_TOKEN_MARKER_ENV = '${MANAGED_TOKEN_MARKER_ENV}';
 const GITHUB_CREDENTIAL_ENV_KEYS = ${JSON.stringify(GITHUB_CREDENTIAL_ENV_KEYS)};
 const LEGACY_BIN_DIR = ${JSON.stringify(path.join(getLodyDataDir(), 'bin'))};
 ${githubCredentialRuntime}
-const WINDOWS_EXECUTABLE_CANDIDATE_NAMES = ['gh.exe', 'gh.cmd', 'gh.bat', 'gh.com', 'gh'];
+const WINDOWS_NATIVE_EXECUTABLE_NAMES = ['gh.exe', 'gh.com'];
+const WINDOWS_FALLBACK_EXECUTABLE_NAMES = ['gh.cmd', 'gh.bat', 'gh'];
+
+const isWindowsBatchFile = (filePath) => {
+  const lower = String(filePath || '').toLowerCase();
+  return lower.endsWith('.cmd') || lower.endsWith('.bat');
+};
+
+const isWindowsNativeExecutable = (filePath) => {
+  const lower = String(filePath || '').toLowerCase();
+  return lower.endsWith('.exe') || lower.endsWith('.com');
+};
 
 const normalizeComparablePath = (value) => {
   const resolved = path.resolve(String(value || ''));
@@ -140,65 +214,180 @@ const isExecutableFile = (filePath) => {
   }
 };
 
-const resolveGhFromPath = () => {
+const resolveNativeWindowsShimTarget = (filePath) => {
+  if (process.platform !== 'win32' || !isWindowsBatchFile(filePath)) return null;
+  const shimComparablePath = toComparablePath(SHIM_PATH);
+  try {
+    const ext = path.extname(filePath);
+    const shimMetaPath = filePath.slice(0, filePath.length - ext.length) + '.shim';
+    const content = fs.readFileSync(shimMetaPath, 'utf8');
+    const match = /^\\s*path\\s*=\\s*"?([^"\\r\\n]+?)"?\\s*$/im.exec(content);
+    if (!match || !match[1]) return null;
+    const target = path.isAbsolute(match[1])
+      ? match[1]
+      : path.resolve(path.dirname(filePath), match[1]);
+    if (
+      isWindowsNativeExecutable(target) &&
+      isExecutableFile(target) &&
+      toComparablePath(target) !== shimComparablePath
+    ) {
+      return target;
+    }
+  } catch {
+    // No sibling .shim metadata file or unreadable.
+  }
+  return null;
+};
+
+const resolveGhFromPath = (nativeOnly = false) => {
   const pathEnv = String(process.env.PATH || '');
   if (!pathEnv) return null;
 
   const shimComparablePath = toComparablePath(SHIM_PATH);
   const shimComparableDir = toComparablePath(SHIM_DIR);
   const shimRoot = path.dirname(shimComparableDir);
-  const candidateNames =
-    process.platform === 'win32' ? WINDOWS_EXECUTABLE_CANDIDATE_NAMES : ['gh'];
+  const legacyBinComparableDir = toComparablePath(LEGACY_BIN_DIR);
+  const isWin = process.platform === 'win32';
+  const primaryNames = isWin ? WINDOWS_NATIVE_EXECUTABLE_NAMES : ['gh'];
+  const fallbackNames = isWin ? WINDOWS_FALLBACK_EXECUTABLE_NAMES : [];
+  let fallbackCandidate = null;
 
   for (const dir of pathEnv.split(path.delimiter)) {
     if (!dir) continue;
-    if (path.dirname(toComparablePath(dir)) === shimRoot || toComparablePath(dir) === toComparablePath(LEGACY_BIN_DIR)) continue;
+    const comparableDir = toComparablePath(dir);
+    if (
+      comparableDir === shimComparableDir ||
+      path.dirname(comparableDir) === shimRoot ||
+      comparableDir === legacyBinComparableDir
+    ) {
+      continue;
+    }
 
-    for (const candidateName of candidateNames) {
+    for (const candidateName of primaryNames) {
       const candidate = path.join(dir, candidateName);
       if (!isExecutableFile(candidate)) continue;
       if (toComparablePath(candidate) === shimComparablePath) continue;
       return candidate;
     }
+
+    for (const candidateName of fallbackNames) {
+      const candidate = path.join(dir, candidateName);
+      if (!isExecutableFile(candidate)) continue;
+      if (toComparablePath(candidate) === shimComparablePath) continue;
+      const nativeTarget = resolveNativeWindowsShimTarget(candidate);
+      if (nativeTarget) return nativeTarget;
+      if (!fallbackCandidate) fallbackCandidate = candidate;
+    }
   }
 
-  return null;
+  return nativeOnly ? null : fallbackCandidate;
 };
 
 const resolveRealGhCommand = () => {
   if (REAL_GH_PATH && isExecutableFile(REAL_GH_PATH)) {
+    if (process.platform === 'win32' && isWindowsBatchFile(REAL_GH_PATH)) {
+      const nativeFromShim = resolveNativeWindowsShimTarget(REAL_GH_PATH);
+      if (nativeFromShim) return nativeFromShim;
+      const nativeFromPath = resolveGhFromPath(true);
+      if (nativeFromPath) return nativeFromPath;
+    }
     return REAL_GH_PATH;
   }
-  return resolveGhFromPath();
+  return resolveGhFromPath(false);
 };
 
-const quoteCmdArg = (arg) => {
-  const value = String(arg || '');
-  if (value === '') return '""';
-  if (!/[\\s"]/u.test(value)) return value;
-  return '"' + value.replace(/"/g, '""') + '"';
+const assertSafeCmdValue = (value) => {
+  const text = String(value ?? '');
+  if (/[\\r\\n\\0]/.test(text)) {
+    throw Object.assign(
+      new Error(
+        'Refusing to invoke Windows batch wrapper (.cmd/.bat) with arguments containing CR, LF, or NUL. Install native gh.exe instead.'
+      ),
+      { code: 'unsafe_windows_batch_arg' }
+    );
+  }
+  return text;
+};
+
+const escapeCmdPercent = (value) => value.replace(/%/g, '%%cd:~,%');
+
+const quoteCrtArg = (value) => {
+  let quoted = '"';
+  let backslashes = 0;
+  for (const char of value) {
+    if (char === '\\\\') {
+      backslashes += 1;
+      continue;
+    }
+    if (char === '"') {
+      quoted += '\\\\'.repeat(backslashes * 2) + '\\\\"';
+    } else {
+      quoted += '\\\\'.repeat(backslashes) + char;
+    }
+    backslashes = 0;
+  }
+  return quoted + '\\\\'.repeat(backslashes * 2) + '"';
+};
+
+const escapeCmdCommand = (command) => {
+  const text = assertSafeCmdValue(command);
+  if (text.includes('"')) {
+    throw Object.assign(
+      new Error(
+        'Refusing to invoke Windows batch wrapper (.cmd/.bat) whose path contains a double quote. Install native gh.exe instead.'
+      ),
+      { code: 'unsafe_windows_batch_arg' }
+    );
+  }
+  return '"' + escapeCmdPercent(text) + '"';
+};
+
+const escapeCmdArg = (arg) => {
+  const text = assertSafeCmdValue(arg);
+  const quoted = quoteCrtArg(text);
+  const caretEscaped = quoted.replace(/([()[\\]!^"\\x60<>&|;, *?])/g, '^$1');
+  return caretEscaped.replace(/%/g, '^%%cd:~,%');
 };
 
 const buildWindowsSpawnSpec = (command, args) => {
-  const lower = String(command || '').toLowerCase();
-  if (process.platform === 'win32' && (lower.endsWith('.cmd') || lower.endsWith('.bat'))) {
-    const cmdline = [quoteCmdArg(command), ...args.map(quoteCmdArg)].join(' ');
-    return { command: 'cmd.exe', args: ['/d', '/s', '/c', cmdline] };
+  if (process.platform === 'win32' && isWindowsBatchFile(command)) {
+    const cmdline = '"' + [escapeCmdCommand(command), ...args.map(escapeCmdArg)].join(' ') + '"';
+    return {
+      command: 'cmd.exe',
+      args: ['/d', '/s', '/c', cmdline],
+      windowsVerbatimArguments: true,
+    };
   }
-  return { command, args };
+  return { command, args, windowsVerbatimArguments: false };
 };
 
 const spawnGh = (command, args, options) => {
   const spec = buildWindowsSpawnSpec(command, args);
-  return spawn(spec.command, spec.args, { windowsHide: true, ...options });
+  return spawn(spec.command, spec.args, {
+    windowsHide: true,
+    ...options,
+    ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
 };
 
 const runGhCommand = (command, args, options) => new Promise((resolve) => {
-  const spec = buildWindowsSpawnSpec(command, args);
+  let spec;
+  try {
+    spec = buildWindowsSpawnSpec(command, args);
+  } catch (error) {
+    resolve({
+      stdout: '',
+      stderr: (error && error.message ? error.message : String(error)) + '\\n',
+      status: null,
+      error,
+    });
+    return;
+  }
   const timeoutMs = Number(options && options.timeout) || 0;
   const child = spawn(spec.command, spec.args, {
     windowsHide: true,
     ...options,
+    ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     timeout: undefined,
   });
   let stdout = '';

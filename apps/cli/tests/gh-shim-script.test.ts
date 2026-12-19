@@ -45,6 +45,9 @@ function harness(
     realpaths?: Record<string, string>;
     miseWhich?: string;
     platform?: NodeJS.Platform;
+    realGhPath?: string;
+    existingFiles?: string[];
+    textFiles?: Record<string, string>;
   } = {}
 ) {
   const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
@@ -55,81 +58,97 @@ function harness(
     token: string;
     metadata: string[];
   }> = [];
-  const launches: Array<{ command: string; args: string[]; env: Record<string, string> }> = [];
-  const spawn = vi.fn((command: string, args: string[], init: { env: Record<string, string> }) => {
-    launches.push({ command, args, env: init.env });
-    const child = Object.assign(new EventEmitter(), {
-      stdout: new EventEmitter(),
-      stderr: new EventEmitter(),
-      kill: vi.fn(),
-    });
-    queueMicrotask(() => {
-      let status = 0;
-      if (args[0] === 'remote')
-        child.stdout.emit('data', options.remote ?? 'git@github.com:cwd/project.git');
-      else if (args[0] === 'symbolic-ref') child.stdout.emit('data', 'feature');
-      else if (args[0] === 'which') {
-        if (options.miseWhich) child.stdout.emit('data', options.miseWhich);
-        else status = 1;
-      } else if (args[0] === 'rev-parse') child.stdout.emit('data', 'abc123');
-      else if (args[0] === 'config') {
-        if (options.mergeBase) child.stdout.emit('data', options.mergeBase);
-        else status = 1;
-      } else if (args[0] === 'auth' && args[1] === 'token') {
-        if (options.localToken) child.stdout.emit('data', options.localToken);
-        else status = 1;
-      } else {
-        const result = options.executions?.[actual.length];
-        actual.push(args);
-        identities.push(init.env.GH_TOKEN);
-        if (result) {
-          status = result.code;
-          if (result.stderr) child.stderr.emit('data', result.stderr);
-          if (result.stdout) child.stdout.emit('data', result.stdout);
-        } else if (args[0] === 'api' && args.some((arg) => /^repos\/.+\/pulls$/.test(arg))) {
-          if (options.prFailure === 'rejected') {
-            status = 1;
-            child.stderr.emit('data', 'HTTP 403: Forbidden');
-          } else {
-            const payload: Record<string, unknown> = {};
-            for (let i = 0; i < args.length; i++) {
-              if (args[i] !== '-f' && args[i] !== '-F') continue;
-              const typed = args[i] === '-F';
-              const field = args[++i] ?? '';
-              const equals = field.indexOf('=');
-              payload[field.slice(0, equals)] = typed
-                ? JSON.parse(field.slice(equals + 1))
-                : field.slice(equals + 1);
-            }
-            pullRequests.push({ payload, token: init.env.GH_TOKEN ?? '', metadata: [] });
-            const repo = args.find((arg) => /^repos\/.+\/pulls$/.test(arg))?.slice(6, -6);
-            if (options.prFailure === 'lost-response') {
+  const launches: Array<{
+    command: string;
+    args: string[];
+    env: Record<string, string>;
+    windowsVerbatimArguments?: boolean;
+  }> = [];
+  const spawn = vi.fn(
+    (
+      command: string,
+      args: string[],
+      init: { env: Record<string, string>; windowsVerbatimArguments?: boolean }
+    ) => {
+      launches.push({
+        command,
+        args,
+        env: init.env,
+        windowsVerbatimArguments: init.windowsVerbatimArguments,
+      });
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        kill: vi.fn(),
+      });
+      queueMicrotask(() => {
+        let status = 0;
+        if (args[0] === 'remote')
+          child.stdout.emit('data', options.remote ?? 'git@github.com:cwd/project.git');
+        else if (args[0] === 'symbolic-ref') child.stdout.emit('data', 'feature');
+        else if (args[0] === 'which') {
+          if (options.miseWhich) child.stdout.emit('data', options.miseWhich);
+          else status = 1;
+        } else if (args[0] === 'rev-parse') child.stdout.emit('data', 'abc123');
+        else if (args[0] === 'config') {
+          if (options.mergeBase) child.stdout.emit('data', options.mergeBase);
+          else status = 1;
+        } else if (args[0] === 'auth' && args[1] === 'token') {
+          if (options.localToken) child.stdout.emit('data', options.localToken);
+          else status = 1;
+        } else {
+          const result = options.executions?.[actual.length];
+          actual.push(args);
+          identities.push(init.env.GH_TOKEN);
+          if (result) {
+            status = result.code;
+            if (result.stderr) child.stderr.emit('data', result.stderr);
+            if (result.stdout) child.stdout.emit('data', result.stdout);
+          } else if (args[0] === 'api' && args.some((arg) => /^repos\/.+\/pulls$/.test(arg))) {
+            if (options.prFailure === 'rejected') {
               status = 1;
-              child.stderr.emit('data', 'connection reset');
+              child.stderr.emit('data', 'HTTP 403: Forbidden');
             } else {
-              child.stdout.emit(
-                'data',
-                options.prFailure === 'invalid-response'
-                  ? '{}'
-                  : JSON.stringify({ number: 42, html_url: `https://github.com/${repo}/pull/42` })
-              );
+              const payload: Record<string, unknown> = {};
+              for (let i = 0; i < args.length; i++) {
+                if (args[i] !== '-f' && args[i] !== '-F') continue;
+                const typed = args[i] === '-F';
+                const field = args[++i] ?? '';
+                const equals = field.indexOf('=');
+                payload[field.slice(0, equals)] = typed
+                  ? JSON.parse(field.slice(equals + 1))
+                  : field.slice(equals + 1);
+              }
+              pullRequests.push({ payload, token: init.env.GH_TOKEN ?? '', metadata: [] });
+              const repo = args.find((arg) => /^repos\/.+\/pulls$/.test(arg))?.slice(6, -6);
+              if (options.prFailure === 'lost-response') {
+                status = 1;
+                child.stderr.emit('data', 'connection reset');
+              } else {
+                child.stdout.emit(
+                  'data',
+                  options.prFailure === 'invalid-response'
+                    ? '{}'
+                    : JSON.stringify({ number: 42, html_url: `https://github.com/${repo}/pull/42` })
+                );
+              }
             }
+          } else if (args[0] === 'api' && args.includes('.object.sha')) {
+            child.stdout.emit('data', options.publishedTip ?? 'abc123');
+          } else if (args[0] === 'api' && args.includes('.default_branch')) {
+            child.stdout.emit('data', 'main');
+          } else if (args[0] === 'pr' && args[1] === 'edit' && pullRequests[0]) {
+            if (options.prFailure === 'metadata') {
+              status = 1;
+              child.stderr.emit('data', 'HTTP 403: Forbidden');
+            } else pullRequests[0].metadata = args.slice(5);
           }
-        } else if (args[0] === 'api' && args.includes('.object.sha')) {
-          child.stdout.emit('data', options.publishedTip ?? 'abc123');
-        } else if (args[0] === 'api' && args.includes('.default_branch')) {
-          child.stdout.emit('data', 'main');
-        } else if (args[0] === 'pr' && args[1] === 'edit' && pullRequests[0]) {
-          if (options.prFailure === 'metadata') {
-            status = 1;
-            child.stderr.emit('data', 'HTTP 403: Forbidden');
-          } else pullRequests[0].metadata = args.slice(5);
         }
-      }
-      child.emit('close', status);
-    });
-    return child;
-  });
+        child.emit('close', status);
+      });
+      return child;
+    }
+  );
   const fetch = vi.fn(async (url: string, init: { body?: string }) => {
     if (url.startsWith('https://api.github.com/'))
       return {
@@ -163,13 +182,20 @@ function harness(
       }),
     };
   });
+  const realGhPath = options.realGhPath ?? '/native/bin/gh';
+  const existingFileSet = options.existingFiles
+    ? new Set(options.existingFiles.map((p) => path.resolve(p).toLowerCase()))
+    : null;
   const source = fs
     .readFileSync(getGhShimHostPath(statePath), 'utf8')
     .replace(
       /main\(\)\.catch\([\s\S]*$/,
       'globalThis.build = async (...args) => (await ghEnvironments(...args).next()).value; globalThis.execute = main;'
     )
-    .replace(/const REAL_GH_PATH = '.*';/, "const REAL_GH_PATH = '/native/bin/gh';");
+    .replace(
+      /const REAL_GH_PATH = '.*';/,
+      `const REAL_GH_PATH = '${realGhPath.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}';`
+    );
   const context = vm.createContext({
     require: (name: string) => {
       if (name === 'child_process') return { spawn };
@@ -177,9 +203,16 @@ function harness(
         return {
           ...fs,
           accessSync: () => {},
-          statSync: () => ({ isFile: () => true }),
+          statSync: (p: string) => {
+            if (existingFileSet && !existingFileSet.has(path.resolve(String(p)).toLowerCase())) {
+              throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+            }
+            return { isFile: () => true };
+          },
           realpathSync: { native: (p: string) => options.realpaths?.[p] ?? p },
           readFileSync: (p: string | number) => {
+            if (options.textFiles && String(p) in options.textFiles)
+              return options.textFiles[String(p)];
             if (options.bodyFiles && String(p) in options.bodyFiles)
               return options.bodyFiles[String(p)];
             if (p === statePath + '.contexts/context.json')
@@ -225,6 +258,7 @@ function harness(
     pullRequests,
     stdout: context.process.stdout.write,
     stderr: context.console.error,
+    processStderr: context.process.stderr.write,
     execute: async (args: string[]) => {
       context.process.argv = ['node', '/shim/gh', ...args];
       await (context.execute as () => Promise<void>)();
@@ -1065,5 +1099,192 @@ describe('Windows Electron gh shim launcher and env isolation', () => {
       expect(launch.env.ELECTRON_RUN_AS_NODE).toBeUndefined();
       expect(launch.env.electron_run_as_node).toBeUndefined();
     }
+  });
+});
+
+describe('Windows batch gh shim hardening', () => {
+  it('prefers native gh.exe across PATH entries and Scoop .shim targets over gh.cmd', async () => {
+    const batchDir = path.join(directory, 'batch-bin');
+    const nativeDir = path.join(directory, 'native-bin');
+    const scoopAppDir = path.join(directory, 'scoop-app');
+    fs.mkdirSync(batchDir, { recursive: true });
+    fs.mkdirSync(nativeDir, { recursive: true });
+    fs.mkdirSync(scoopAppDir, { recursive: true });
+    const batchGh = path.join(batchDir, 'gh.cmd');
+    const nativeGh = path.join(nativeDir, 'gh.exe');
+    const scoopNativeGh = path.join(scoopAppDir, 'gh.exe');
+    fs.writeFileSync(batchGh, '@echo off\r\n');
+    fs.writeFileSync(nativeGh, 'MZ');
+    fs.writeFileSync(scoopNativeGh, 'MZ');
+
+    // Host-side generation prefers native gh.exe in a later PATH directory over gh.cmd.
+    const platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    vi.stubEnv('PATH', [batchDir, nativeDir].join(path.delimiter));
+    const winStatePath = path.join(directory, 'win-resolve-broker.json');
+    ensureGhShimScript(winStatePath);
+    const nodeScriptPath = path.join(getGhShimHostBinDir(winStatePath), 'gh');
+    expect(fs.readFileSync(nodeScriptPath, 'utf8')).toContain(
+      `const REAL_GH_PATH = '${nativeGh.replace(/\\/g, '\\\\')}';`
+    );
+    platformSpy.mockRestore();
+
+    // Shim-side runtime resolution upgrades a baked-in gh.cmd to native gh.exe found on PATH.
+    const upgradedFromPath = harness({
+      platform: 'win32',
+      personal: true,
+      realGhPath: batchGh,
+      existingFiles: [batchGh, nativeGh],
+      env: { PATH: [batchDir, nativeDir].join(path.delimiter) },
+    });
+    expect(await upgradedFromPath.execute(['pr', 'view', '1', '-R', 'owner/repo'])).toBe(0);
+    expect(upgradedFromPath.launches.at(-1)).toMatchObject({
+      command: nativeGh,
+      args: ['pr', 'view', '1', '-R', 'owner/repo'],
+    });
+    expect(upgradedFromPath.launches.at(-1)?.windowsVerbatimArguments).toBeUndefined();
+
+    // Shim-side runtime resolution resolves a Scoop .shim sibling to its native gh.exe.
+    const upgradedFromScoop = harness({
+      platform: 'win32',
+      personal: true,
+      realGhPath: batchGh,
+      existingFiles: [batchGh, scoopNativeGh],
+      textFiles: {
+        [path.join(batchDir, 'gh.shim')]: `path = "${scoopNativeGh}"\r\n`,
+      },
+      env: { PATH: batchDir },
+    });
+    expect(await upgradedFromScoop.execute(['pr', 'view', '1', '-R', 'owner/repo'])).toBe(0);
+    expect(upgradedFromScoop.launches.at(-1)).toMatchObject({
+      command: scoopNativeGh,
+      args: ['pr', 'view', '1', '-R', 'owner/repo'],
+    });
+    expect(upgradedFromScoop.launches.at(-1)?.windowsVerbatimArguments).toBeUndefined();
+  });
+
+  it.each(['gh.cmd', 'gh.bat'])(
+    'escapes cmd.exe metacharacters, env vars, quotes, and spaces with windowsVerbatimArguments for %s',
+    async (batchName) => {
+      const batchDir = path.join(directory, '100%dev');
+      const batchPath = path.join(batchDir, batchName);
+      const payloads = [
+        'branch&echo_lody_cmd_inj_marker',
+        'branch|echo_lody_pipe_marker',
+        '%COMSPEC%',
+        'a" & echo_lody_quote_marker',
+        '<>()^!hello world',
+        '',
+      ];
+
+      for (const payload of payloads) {
+        const h = harness({
+          platform: 'win32',
+          personal: true,
+          realGhPath: batchPath,
+          existingFiles: [batchPath],
+          env: { PATH: batchDir },
+        });
+        expect(await h.execute(['pr', 'view', payload, '-R', 'owner/repo'])).toBe(0);
+        const launch = h.launches.at(-1);
+        expect(launch?.command).toBe('cmd.exe');
+        expect(launch?.windowsVerbatimArguments).toBe(true);
+        expect(launch?.args.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+
+        const cmdline = launch?.args[3] ?? '';
+        // Outer quotes for cmd.exe /s /c.
+        expect(cmdline.startsWith('"') && cmdline.endsWith('"')).toBe(true);
+        const inner = cmdline.slice(1, -1);
+        // Command path neutralizes % expansion.
+        expect(inner).toContain('100%%cd:~,%dev');
+        // No unescaped &, |, <, >, (, ), !, %COMSPEC%, or "" quote-doubling inside /s /c command line.
+        expect(inner).not.toMatch(/(?<!\^)[&|<>()!]/);
+        expect(inner).not.toContain('%COMSPEC%');
+        expect(inner).not.toContain('""');
+      }
+    }
+  );
+
+  it.each([
+    ['LF', 'line1\nline2'],
+    ['CR', 'line1\rline2'],
+    ['CRLF', 'line1\r\nline2'],
+    ['NUL', 'before\0after'],
+  ])('rejects %s control characters before spawning cmd.exe for .cmd targets', async (_, arg) => {
+    const batchDir = path.join(directory, 'only-batch');
+    const batchPath = path.join(batchDir, 'gh.cmd');
+    const h = harness({
+      platform: 'win32',
+      personal: true,
+      realGhPath: batchPath,
+      existingFiles: [batchPath],
+      env: { PATH: batchDir },
+    });
+    await expect(h.execute(['pr', 'view', arg, '-R', 'owner/repo'])).rejects.toThrow(
+      /CR, LF, or NUL/
+    );
+    expect(h.launches.some((launch) => launch.command === 'cmd.exe')).toBe(false);
+  });
+
+  it('fails closed in createPrViaRest when a multiline PR body targets a .cmd wrapper', async () => {
+    const batchDir = path.join(directory, 'only-batch-pr');
+    const batchPath = path.join(batchDir, 'gh.cmd');
+    const h = harness({
+      platform: 'win32',
+      personal: true,
+      realGhPath: batchPath,
+      existingFiles: [batchPath],
+      env: { PATH: batchDir },
+    });
+    expect(
+      await h.execute([
+        'pr',
+        'create',
+        '-R',
+        'owner/repo',
+        '--title',
+        'Title',
+        '--body',
+        'Line 1\nLine 2',
+        '--base',
+        'main',
+        '--head',
+        'feature',
+      ])
+    ).toBe(1);
+    const stderrOutput = h.processStderr.mock.calls
+      .map((args: unknown[]) => String(args[0]))
+      .join('');
+    expect(stderrOutput).toContain('Install native gh.exe instead');
+    expect(h.launches.some((launch) => launch.command === 'cmd.exe')).toBe(false);
+  });
+
+  it('allows multiline PR bodies directly when native gh.exe is used on Windows', async () => {
+    const nativeDir = path.join(directory, 'native-pr');
+    const nativePath = path.join(nativeDir, 'gh.exe');
+    const h = harness({
+      platform: 'win32',
+      personal: true,
+      realGhPath: nativePath,
+      existingFiles: [nativePath],
+      env: { PATH: nativeDir },
+    });
+    expect(
+      await h.execute([
+        'pr',
+        'create',
+        '-R',
+        'owner/repo',
+        '--title',
+        'Title',
+        '--body',
+        'Line 1\nLine 2',
+        '--base',
+        'main',
+        '--head',
+        'feature',
+      ])
+    ).toBe(0);
+    expect(h.launches.some((launch) => launch.command === 'cmd.exe')).toBe(false);
+    expect(h.pullRequests[0]?.payload.body).toBe('Line 1\nLine 2');
   });
 });
