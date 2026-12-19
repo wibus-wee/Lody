@@ -15,12 +15,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 const MAX_TERMINAL_LINE_BUFFER_BYTES: usize = 1024 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_MAX_BYTES: usize = 1024;
 
 static NEXT_TERMINAL_SINK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -615,15 +618,95 @@ async fn handle_client_message<W: AsyncWriteExt + Unpin>(
     }
 }
 
-async fn run_single_terminal_connection<S>(stream: S, service: Arc<dyn ApplicationService>)
-where
+async fn read_bounded_handshake_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<Result<String, ()>>> {
+    let mut buf = Vec::new();
+    let mut overflow = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() && !overflow {
+                return Ok(None);
+            }
+            if overflow {
+                return Ok(Some(Err(())));
+            }
+            return Ok(Some(Ok(String::from_utf8_lossy(&buf).into_owned())));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !overflow {
+                if buf.len() + pos > max_bytes {
+                    overflow = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&available[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            if overflow {
+                return Ok(Some(Err(())));
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(Some(Ok(String::from_utf8_lossy(&buf).into_owned())));
+        }
+        let n = available.len();
+        if !overflow {
+            if buf.len() + n > max_bytes {
+                overflow = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(n);
+    }
+}
+
+async fn run_single_terminal_connection<S>(
+    stream: S,
+    service: Arc<dyn ApplicationService>,
+    expected_token: String,
+) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let (read_half, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+
+    let auth_line = match tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        read_bounded_handshake_line(&mut reader, HANDSHAKE_MAX_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(Some(Ok(line)))) => line,
+        _ => return,
+    };
+    let Ok(hello) = serde_json::from_str::<Value>(&auth_line) else {
+        return;
+    };
+    let hello_type = hello.get("type").and_then(Value::as_str);
+    let supplied_token = hello.get("token").and_then(Value::as_str).unwrap_or("");
+    if hello_type != Some("authenticate")
+        || !crate::mcp_http::timing_safe_token_equal(supplied_token, &expected_token)
+    {
+        return;
+    }
+    if writer
+        .write_all(b"{\"type\":\"authenticated\"}\n")
+        .await
+        .is_err()
+    {
+        return;
+    }
+
     let sink_id = NEXT_TERMINAL_SINK_ID.fetch_add(1, Ordering::SeqCst);
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TerminalOutboundEvent>();
     service.register_terminal_sink(sink_id, Arc::new(SocketSinkForwarder { tx: ev_tx }));
 
-    let (mut reader, mut writer) = tokio::io::split(stream);
     let mut state = ConnectionReplayState::default();
     let mut read_buf = [0u8; 4096];
     let mut utf8_pending = Vec::with_capacity(4);
@@ -735,18 +818,27 @@ where
 pub async fn start_local_terminal_server(
     data_dir: &Path,
     namespace: &str,
+    token: String,
     service: Arc<dyn ApplicationService>,
     shutdown: CancellationToken,
 ) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
     let home_dir = lody_env::home_dir();
-    start_local_terminal_server_in_home(data_dir, home_dir.as_deref(), namespace, service, shutdown)
-        .await
+    start_local_terminal_server_in_home(
+        data_dir,
+        home_dir.as_deref(),
+        namespace,
+        token,
+        service,
+        shutdown,
+    )
+    .await
 }
 
 pub(crate) async fn start_local_terminal_server_in_home(
     data_dir: &Path,
     home_dir: Option<&Path>,
     namespace: &str,
+    token: String,
     service: Arc<dyn ApplicationService>,
     shutdown: CancellationToken,
 ) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
@@ -822,10 +914,13 @@ pub(crate) async fn start_local_terminal_server_in_home(
                             }
                         }
                         let svc = Arc::clone(&service);
+                        let conn_token = token.clone();
                         let conn_cancel = shutdown.clone();
                         drop(tracker.spawn(async move {
                             conn_cancel
-                                .run_until_cancelled(run_single_terminal_connection(stream, svc))
+                                .run_until_cancelled(run_single_terminal_connection(
+                                    stream, svc, conn_token,
+                                ))
                                 .await;
                         }));
                     }
@@ -861,10 +956,13 @@ pub(crate) async fn start_local_terminal_server_in_home(
                     accept_res = listener.accept_stream() => {
                         let Ok(stream) = accept_res else { continue };
                         let svc = Arc::clone(&service);
+                        let conn_token = token.clone();
                         let conn_cancel = shutdown.clone();
                         drop(tracker.spawn(async move {
                             conn_cancel
-                                .run_until_cancelled(run_single_terminal_connection(stream, svc))
+                                .run_until_cancelled(run_single_terminal_connection(
+                                    stream, svc, conn_token,
+                                ))
                                 .await;
                         }));
                     }
@@ -880,7 +978,7 @@ pub(crate) async fn start_local_terminal_server_in_home(
 
     #[cfg(all(not(unix), not(windows)))]
     {
-        drop((service, shutdown));
+        drop((token, service, shutdown));
         Err(PortError::capability_unavailable("local-terminal"))
     }
 }

@@ -11,6 +11,12 @@ import {
 import { isWebContentsUnavailable, removeWebContentsListener, sendToWebContents } from '../utils'
 
 const REQUEST_TIMEOUT_MS = 10_000
+const AUTH_TIMEOUT_MS = 5_000
+
+export type TerminalRelayEndpoint = {
+  socketPath: string
+  token: string
+}
 
 type PendingRequest = {
   resolve: (event: TerminalServerEvent) => void
@@ -34,9 +40,10 @@ function toDaemonUnavailableError(error: unknown): Error {
 }
 
 export class TerminalRelay {
-  private readonly resolveSocketPath: () => string
+  private readonly resolveEndpoint: () => TerminalRelayEndpoint
   private readonly createSocket: (socketPath: string) => net.Socket
   private socket: net.Socket | null = null
+  private authenticated = false
   private connecting: Promise<void> | null = null
   private buffer = ''
   private requestSeq = 0
@@ -46,10 +53,10 @@ export class TerminalRelay {
   private readonly senderTerminalIds = new Map<WebContents, Set<string>>()
 
   constructor(
-    socketPath: string | (() => string),
+    endpoint: () => TerminalRelayEndpoint,
     createSocket: (socketPath: string) => net.Socket = (path) => net.createConnection(path)
   ) {
-    this.resolveSocketPath = typeof socketPath === 'function' ? socketPath : () => socketPath
+    this.resolveEndpoint = endpoint
     this.createSocket = createSocket
   }
 
@@ -125,6 +132,7 @@ export class TerminalRelay {
   destroy(): void {
     this.socket?.destroy()
     this.socket = null
+    this.authenticated = false
     this.connecting = null
     for (const [requestId, pending] of this.pending) {
       clearTimeout(pending.timeout)
@@ -184,41 +192,88 @@ export class TerminalRelay {
   }
 
   private async ensureConnected(): Promise<void> {
-    if (this.socket && !this.socket.destroyed) {
+    if (this.authenticated && this.socket && !this.socket.destroyed) {
       return
     }
     if (this.connecting) {
       return await this.connecting
     }
 
-    const socketPath = this.resolveSocketPath()
+    const endpoint = this.resolveEndpoint()
     this.connecting = new Promise<void>((resolve, reject) => {
-      const socket = this.createSocket(socketPath)
+      const socket = this.createSocket(endpoint.socketPath)
       this.socket = socket
+      this.authenticated = false
       this.buffer = ''
+      const authTimeout = setTimeout(
+        () => socket.destroy(new Error('local_ipc_auth_timeout')),
+        AUTH_TIMEOUT_MS
+      )
+      authTimeout.unref?.()
       // Events of a destroyed or replaced socket must not reject requests or
       // feed bytes into its successor.
       const current = (): boolean => this.socket === socket
 
       socket.once('connect', () => {
-        if (current()) this.connecting = null
-        resolve()
+        if (!current()) return
+        socket.write(`${JSON.stringify({ type: 'authenticate', token: endpoint.token })}\n`)
       })
       socket.once('error', (error) => {
+        clearTimeout(authTimeout)
         if (current()) {
+          this.authenticated = false
           this.connecting = null
           this.rejectAllPending(error)
         }
         reject(error)
       })
       socket.on('close', () => {
+        clearTimeout(authTimeout)
+        reject(new Error('terminal_socket_closed'))
         if (!current()) return
         this.socket = null
+        this.authenticated = false
         this.connecting = null
         this.rejectAllPending(new Error('terminal_socket_closed'))
       })
       socket.on('data', (chunk) => {
-        if (current() && !socket.destroyed) this.handleData(chunk.toString('utf8'))
+        if (!current() || socket.destroyed) return
+        if (!this.authenticated) {
+          this.buffer += chunk.toString('utf8')
+          const newlineIndex = this.buffer.indexOf('\n')
+          if (newlineIndex < 0) return
+          const line = this.buffer.slice(0, newlineIndex).trim()
+          this.buffer = this.buffer.slice(newlineIndex + 1)
+          let hello: unknown
+          try {
+            hello = JSON.parse(line)
+          } catch {
+            clearTimeout(authTimeout)
+            socket.destroy(new Error('local_ipc_auth_failed'))
+            return
+          }
+          if (
+            !hello ||
+            typeof hello !== 'object' ||
+            !('type' in hello) ||
+            hello.type !== 'authenticated'
+          ) {
+            clearTimeout(authTimeout)
+            socket.destroy(new Error('local_ipc_auth_failed'))
+            return
+          }
+          this.authenticated = true
+          clearTimeout(authTimeout)
+          this.connecting = null
+          resolve()
+          if (this.buffer.length > 0 && current() && !socket.destroyed) {
+            const remainder = this.buffer
+            this.buffer = ''
+            this.handleData(remainder)
+          }
+          return
+        }
+        this.handleData(chunk.toString('utf8'))
       })
     })
 

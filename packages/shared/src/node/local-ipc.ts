@@ -39,7 +39,6 @@ import {
 } from '../automations/control';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { Data, Effect } from 'effect';
@@ -303,15 +302,8 @@ export function getLocalDaemonSocketPath(
   pipeSuffix?: string
 ): string {
   if (process.platform === 'win32') {
-    if (pipeSuffix) return makeWindowsLocalPipePath(basename, pipeSuffix);
-    // Legacy terminal endpoint has a separate protocol and CJS client.
-    const user = os.userInfo();
-    const suffix = crypto
-      .createHash('sha256')
-      .update(`${user.uid}:${user.username}:${os.homedir()}`)
-      .digest('hex')
-      .slice(0, 16);
-    return `\\\\.\\pipe\\${basename}-${suffix}`;
+    if (!pipeSuffix) throw new Error('local_ipc_pipe_suffix_required');
+    return makeWindowsLocalPipePath(basename, pipeSuffix);
   }
 
   const socketPath = path.join(getLocalDaemonRunDir(platform), `${basename}.sock`);

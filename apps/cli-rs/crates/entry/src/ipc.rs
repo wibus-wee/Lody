@@ -2170,6 +2170,7 @@ async fn serve_local_daemon_inner(
         data_dir,
         Some(home_dir),
         namespace,
+        token.clone(),
         Arc::clone(&service),
         entry_scope.cancel.clone(),
     )

@@ -28,6 +28,7 @@ import {
   makeLocalProbeClientSocket,
   readLocalDaemonRunFile,
 } from '@lody/shared/node/local-ipc';
+import { getLocalTerminalSocketPath } from '@lody/shared/node/local-terminal';
 import {
   getLocalIpcSocketServersForTest,
   startLocalIpcSocketServers,
@@ -251,6 +252,14 @@ describe('local IPC socket server', () => {
     const paths = makePaths();
     const config = makeServerConfig(paths);
     const run = await startLocalIpcSocketServers(config);
+    const expectedTerminalSocketPath = getLocalTerminalSocketPath(
+      undefined,
+      getLocalIpcServerCredentials().pipeSuffix
+    );
+    expect(run.terminalSocketPath).toBe(expectedTerminalSocketPath);
+    expect(readLocalDaemonRunFile(paths.runFilePath).terminalSocketPath).toBe(
+      expectedTerminalSocketPath
+    );
     for (const token of ['', 'b'.repeat(64)]) {
       const result = await Effect.runPromise(
         Effect.flip(

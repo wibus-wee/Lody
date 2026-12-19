@@ -207,14 +207,20 @@ void test('redial discovers rotated addresses and secrets after an unavailable r
 
 void test('a socket dropped for a protocol error does not fail requests on its successor', async () => {
   const sockets = []
-  const relay = new TerminalRelay('/unused/terminal.sock', () => {
-    const socket = createControlledSocket()
-    sockets.push(socket)
-    return socket
-  })
+  const token = 'a'.repeat(64)
+  const relay = new TerminalRelay(
+    () => ({ socketPath: '/unused/terminal.sock', token }),
+    () => {
+      const socket = createControlledSocket()
+      sockets.push(socket)
+      return socket
+    }
+  )
 
   const first = relay.list('session-1')
   sockets[0].emit('connect')
+  assert.deepEqual(sockets[0].writes, [{ type: 'authenticate', token }])
+  sockets[0].emit('data', Buffer.from('{"type":"authenticated"}\n'))
   await settle()
   sockets[0].emit('data', Buffer.from('not json\n'))
   await assert.rejects(first, /invalid_terminal_server_event/)
@@ -223,8 +229,9 @@ void test('a socket dropped for a protocol error does not fail requests on its s
   const second = relay.list('session-1')
   assert.equal(sockets.length, 2)
   sockets[1].emit('connect')
+  sockets[1].emit('data', Buffer.from('{"type":"authenticated"}\n'))
   await settle()
-  const { requestId } = sockets[1].writes[0]
+  const { requestId } = sockets[1].writes[1]
   sockets[1].emit(
     'data',
     Buffer.from(
@@ -236,14 +243,14 @@ void test('a socket dropped for a protocol error does not fail requests on its s
   relay.destroy()
 })
 
-void test('TerminalRelay resolves socket path lazily on each connect so long-path daemon.json discovery recovers after boot', async () => {
+void test('TerminalRelay resolves socket path and token lazily on each connect so daemon restarts and long-path daemon.json discovery recover', async () => {
   const dialedPaths = []
   const sockets = []
-  let resolvedPath = null
+  let endpoint = null
   const relay = new TerminalRelay(
     () => {
-      if (!resolvedPath) throw new Error('local_ipc_socket_path_too_long:/too/long/path')
-      return resolvedPath
+      if (!endpoint) throw new Error('local_ipc_credentials_missing')
+      return endpoint
     },
     (socketPath) => {
       dialedPaths.push(socketPath)
@@ -253,15 +260,17 @@ void test('TerminalRelay resolves socket path lazily on each connect so long-pat
     }
   )
 
-  await assert.rejects(relay.list('session-1'), /daemon_unavailable:local_ipc_socket_path_too_long/)
+  await assert.rejects(relay.list('session-1'), /daemon_unavailable:local_ipc_credentials_missing/)
   assert.deepEqual(dialedPaths, [])
 
-  resolvedPath = '/private/run/ld-123456/t.sock'
+  endpoint = { socketPath: '/private/run/ld-123456/t.sock', token: 'a'.repeat(64) }
   const listPromise = relay.list('session-1')
   assert.deepEqual(dialedPaths, ['/private/run/ld-123456/t.sock'])
   sockets[0].emit('connect')
+  assert.deepEqual(sockets[0].writes, [{ type: 'authenticate', token: 'a'.repeat(64) }])
+  sockets[0].emit('data', Buffer.from('{"type":"authenticated"}\n'))
   await settle()
-  const { requestId } = sockets[0].writes[0]
+  const { requestId } = sockets[0].writes[1]
   sockets[0].emit(
     'data',
     Buffer.from(
@@ -269,6 +278,24 @@ void test('TerminalRelay resolves socket path lazily on each connect so long-pat
     )
   )
   assert.deepEqual(await listPromise, [])
+
+  // Simulate daemon restart: socket closes and daemon.json publishes a new endpoint + token.
+  sockets[0].emit('close')
+  endpoint = { socketPath: '/private/run/ld-654321/t.sock', token: 'b'.repeat(64) }
+  const secondList = relay.list('session-1')
+  assert.deepEqual(dialedPaths, ['/private/run/ld-123456/t.sock', '/private/run/ld-654321/t.sock'])
+  sockets[1].emit('connect')
+  assert.deepEqual(sockets[1].writes, [{ type: 'authenticate', token: 'b'.repeat(64) }])
+  sockets[1].emit('data', Buffer.from('{"type":"authenticated"}\n'))
+  await settle()
+  const { requestId: secondRequestId } = sockets[1].writes[1]
+  sockets[1].emit(
+    'data',
+    Buffer.from(
+      `${JSON.stringify({ type: 'terminals', requestId: secondRequestId, sessionId: 'session-1', terminals: [] })}\n`
+    )
+  )
+  assert.deepEqual(await secondList, [])
   relay.destroy()
 })
 
@@ -696,11 +723,14 @@ void test('handles attachSender disposal, render-process-gone peer cleanup, relo
 
 void test('TerminalRelay isolates disposed senders and logs non-disposal errors without blocking healthy windows', async (t) => {
   const sockets = []
-  const relay = new TerminalRelay('/unused/terminal.sock', () => {
-    const socket = createControlledSocket()
-    sockets.push(socket)
-    return socket
-  })
+  const relay = new TerminalRelay(
+    () => ({ socketPath: '/unused/terminal.sock', token: 'a'.repeat(64) }),
+    () => {
+      const socket = createControlledSocket()
+      sockets.push(socket)
+      return socket
+    }
+  )
 
   const disposing = createEmitterSender({
     onSend: () => {
@@ -718,6 +748,7 @@ void test('TerminalRelay isolates disposed senders and logs non-disposal errors 
   relay.send({ type: 'attach', terminalId: 'term-1' }, failing)
   relay.send({ type: 'attach', terminalId: 'term-1' }, healthy)
   sockets[0].emit('connect')
+  sockets[0].emit('data', Buffer.from('{"type":"authenticated"}\n'))
   await settle()
 
   const errors = []
